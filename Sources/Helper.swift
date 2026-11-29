@@ -55,7 +55,9 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 14 ;;
+      version) echo 15 ;;
+      dns-reset)
+        exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/wgtoggle-root" wgcore dns-repair --reset ;;
       dns-repair)
         # split-DNS resolvers, then global DNS (a config's DNS =) left behind by a crash or reboot
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c '/bin/bash -c "$1"; "$0" wgcore dns-repair' "$H/wgtoggle-root" \#(shellQuote(SplitDNS.repairScript())) ;;
@@ -313,7 +315,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 14
+    static let currentVersion = 15
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false

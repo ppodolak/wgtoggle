@@ -106,6 +106,13 @@ extension AppDelegate {
                 return mi
             }
             if !KillSwitch.tunnels.isEmpty && !KillSwitch.isActive { ks.append(item("Turn On Again (off since restart)", #selector(reapplyKillSwitch))) }
+            ks.append(.separator())
+            let strictItem = item("Strict: Block the Local Network Too", #selector(toggleKillSwitchStrict))
+            strictItem.state = KillSwitch.strict ? .on : .off
+            ks.append(strictItem)
+            if !KillSwitch.exceptions.isEmpty || !KillSwitch.resolvers.isEmpty {
+                ks.append(disabled("Exceptions: \((KillSwitch.exceptions + KillSwitch.resolvers.map { "DNS " + $0 }).joined(separator: ", "))"))
+            }
             menu.addItem(submenu(KillSwitch.isActive ? "Kill Switch (on)" : "Kill Switch", ks))
             if tunnels.count > 1 {
                 let hops = Hops.via

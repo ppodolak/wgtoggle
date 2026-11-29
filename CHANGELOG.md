@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Security
+- Kill switch rules are stateless, and loading them cuts existing connections to protected networks: a connection opened earlier can't keep flowing (tested with a live TCP connection on real pf).
+- The kill switch check compares a fingerprint of the rules pf really holds and checks the `com.apple/*` anchors are evaluated, instead of only counting rules. `wgtoggle killswitch verify` runs it on demand.
+- An unreadable config or an unknown interface leaves the loaded kill switch rules alone instead of loading weaker ones.
+- Full-tunnel kill switch: DNS outside the tunnel only to resolvers you allow (`wgtoggle killswitch resolver add IP`); strict mode without the local network; explicit exceptions (`allow NET`). Only one full tunnel can be protected at a time.
+- Tunnels left by wg-quick are taken down without running Homebrew's wg-quick or bash as root.
+- wireguard-go is only signalled when its PID still has the exact start time and executable recorded at connect.
+
+### Fixed
+- A failed connect says whether undoing it worked (and keeps the state to retry when it didn't).
+- Server routes of full tunnels are shared between tunnels using the same server and replaced in place on network changes, so a failed update keeps the old route.
+- Network changes are detected by gateway *and* interface (Wi-Fi to Ethernet behind the same router).
+- Global DNS: every change is read back; the backup is only removed after a verified restore; a service whose settings can't be read isn't changed; a damaged backup stops changes until `wgtoggle dns repair --reset`.
+
+### Changed
+- Passwordless helper v15.
+
+### Tests
+- A real WireGuard handshake and encrypted keepalives between two tunnels on the CI runner; global DNS restore failures injected with a fake `networksetup`.
+
 ## 1.18.0 - 2026-11-29
 
 ### Added

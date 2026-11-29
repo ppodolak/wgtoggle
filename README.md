@@ -218,9 +218,18 @@ WGToggle checks rules 1–3 when you add a tunnel.
 | Tunnel routes | Protection |
 |---|---|
 | Private networks (e.g. `10.20.0.0/16`) | those networks only through the tunnel; the rest of your traffic is untouched |
-| Everything (`0.0.0.0/0`, `::/0`) | all traffic, IPv4 and IPv6, only through the tunnel, except the local network (LAN, DHCP), loopback and the VPN servers; while the tunnel is down, DNS is allowed so it can reconnect |
+| Everything (`0.0.0.0/0`, `::/0`) | all traffic, IPv4 and IPv6, only through the tunnel, except loopback, DHCP, IPv6 neighbour discovery, the VPN servers, your exceptions and, in standard mode, the local network. DNS outside the tunnel only to resolvers you allow. One full tunnel can be protected at a time |
 
-The rules follow each tunnel's interface as it connects and disconnects, and in passwordless mode they're checked every minute, after wake and after network changes, and reloaded if pf was disabled or flushed. pf rules don't survive a restart: with the passwordless helper they're re-armed at launch.
+Modes and exceptions (`wgtoggle killswitch …`):
+
+| Command | Effect |
+|---|---|
+| `mode strict` | full tunnels don't allow the local network either (menu: Kill Switch → Strict) |
+| `allow 192.168.50.0/24` / `disallow …` | a network that's always reachable outside the tunnel |
+| `resolver add 9.9.9.9` | a DNS server a full tunnel that's down may use to find its server again (with none, only LAN resolvers in standard mode) |
+| `verify` | checks that pf is on and enforces exactly the rules WGToggle loaded |
+
+The rules keep no connection state, and loading them cuts existing connections to protected networks, so nothing opened earlier keeps flowing. The rules follow each tunnel's interface as it connects and disconnects, and in passwordless mode they're checked every minute, after wake and after network changes, and reloaded if pf was disabled or flushed. pf rules don't survive a restart: with the passwordless helper they're re-armed at launch.
 
 **Multi-hop** (menu → Multi-Hop, or `wgtoggle hop NAME VIA`): a tunnel's server is reached through another tunnel, which is connected first.
 

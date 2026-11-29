@@ -42,6 +42,23 @@ mkconf() {   # mkconf NAME OCTET [extra Interface lines…]
 }
 ifaces() { ifconfig -l | tr ' ' '\n' | grep -c '^utun' || true; }
 
+echo "== real WireGuard: two tunnels on this machine complete a handshake and exchange encrypted packets"
+KA=$("$W" genkey); KB=$("$W" genkey); PA=$(echo "$KA" | "$W" pubkey); PB=$(echo "$KB" | "$W" pubkey)
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51901\nAddress = 10.88.0.1/32\n\n[Peer]\nPublicKey = %s\nEndpoint = 127.0.0.1:51902\nAllowedIPs = 10.88.0.2/32\nPersistentKeepalive = 1\n' "$KA" "$PB" > "$CONF_DIR/wgpa.conf"
+printf '[Interface]\nPrivateKey = %s\nListenPort = 51902\nAddress = 10.88.0.2/32\n\n[Peer]\nPublicKey = %s\nEndpoint = 127.0.0.1:51901\nAllowedIPs = 10.88.0.1/32\nPersistentKeepalive = 1\n' "$KB" "$PA" > "$CONF_DIR/wgpb.conf"
+chmod 600 "$CONF_DIR/wgpa.conf" "$CONF_DIR/wgpb.conf"
+"$W" up wgpa; "$W" up wgpb
+ok=0
+for i in $(seq 1 20); do
+  st=$(sudo "$APP/Contents/MacOS/WGToggle" wgcore status)
+  if awk '$1=="wgpa" && $3>0 && $4>0 {a=1} $1=="wgpb" && $3>0 && $4>0 {b=1} END {exit !(a&&b)}' <<< "$st"; then ok=1; break; fi
+  sleep 1
+done
+[ $ok = 1 ] || fail "no WireGuard handshake between the two tunnels: $st"
+echo "$st" | grep -E '^wgp'
+"$W" down wgpa; "$W" down wgpb
+rm -f "$CONF_DIR/wgpa.conf" "$CONF_DIR/wgpb.conf"
+
 echo "== a failing PostUp hook rolls the connect back"
 mkconf hookfail 91 "PostUp = false"
 before=$(ifaces)
@@ -159,9 +176,36 @@ AllowedIPs = 1.1.1.1/32
 CONF
 chmod 600 "$CONF_DIR/ks.conf"
 curl -sm8 -o /dev/null https://1.1.1.1 || fail "1.1.1.1 not reachable before the test"
+# a connection opened BEFORE the kill switch must not keep sending afterwards
+rm -f /tmp/ks-ready /tmp/ks-go /tmp/ks-result
+python3 - <<'PY' &
+import os, socket, time
+s = socket.create_connection(("1.1.1.1", 80), timeout=8)
+open("/tmp/ks-ready", "w").close()
+while not os.path.exists("/tmp/ks-go"): time.sleep(0.2)
+try:
+    s.settimeout(6); s.sendall(b"GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")
+    r = "got" if s.recv(100) else "closed"
+except Exception as e:
+    r = "blocked " + type(e).__name__
+open("/tmp/ks-result", "w").write(r)
+PY
+for i in $(seq 1 40); do [ -e /tmp/ks-ready ] && break; sleep 0.25; done
+[ -e /tmp/ks-ready ] || fail "couldn't open the test connection"
 "$W" killswitch on ks
 grep -q "1.1.1.1/32" <<< "$("$W" killswitch status)" || fail "kill switch not active"
 if curl -sm5 -o /dev/null https://1.1.1.1; then fail "kill switch didn't block the protected network"; fi
+touch /tmp/ks-go; wait
+[[ "$(cat /tmp/ks-result)" != got ]] || fail "a connection opened before the kill switch still got through"
+echo "existing connection: $(cat /tmp/ks-result)"
+rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
+grep -q "no state" <<< "$rules" || fail "pass rules keep state"
+"$W" killswitch verify > /dev/null || fail "freshly loaded rules don't verify"
+# rules changed behind WGToggle's back are noticed (the app checks this every minute and reloads)
+echo "block drop out quick inet from any to 192.0.2.77" | sudo pfctl -q -a com.apple/wgtoggle -f -
+if "$W" killswitch verify > /dev/null 2>&1; then fail "tampered rules passed verification"; fi
+"$W" killswitch apply > /dev/null
+"$W" killswitch verify > /dev/null || fail "reloaded rules don't verify"
 curl -sm8 -o /dev/null https://example.com || fail "kill switch blocked unrelated internet"
 rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
 grep -q "block return out quick inet from any to 1.1.1.1" <<< "$rules" || fail "no block rule for the down tunnel: $rules"

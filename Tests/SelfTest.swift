@@ -257,10 +257,14 @@ do {
     let ta = Tunnel(name: "a", path: dir + "/a.conf"), tb = Tunnel(name: "b", path: dir + "/b.ovpn")
     let ra = configText(ta).map(tunnelRoutes) ?? [], rb = configText(tb).map(tunnelRoutes) ?? []
     check(KillSwitch.kind(ta) == "full tunnel" && KillSwitch.kind(tb) == "private networks", "protection kind from what a tunnel routes")
-    let down = KillSwitch.tokens(for: [(ta, ra, nil), (tb, rb, nil)], servers: ["203.0.113.9"])
-    check(down == ["allow:203.0.113.9", "net:fd40::/48", "net:10.40.0.0/16", "net:10.41.0.0/16", "full"], "tokens: servers first, most specific first, full tunnel last (\(down))")
-    let up = KillSwitch.tokens(for: [(ta, ra, "utun7"), (tb, rb, nil)], servers: [])
-    check(up.contains("net:10.40.0.0/16@utun7") && up.contains("net:10.41.0.0/16") && up.last == "full@utun7", "an up tunnel's networks are bound to its own interface (\(up))")
+    let down = try! KillSwitch.tokens(for: [(ta, ra, nil), (tb, rb, nil)], servers: ["203.0.113.9"])
+    check(down == ["allow:203.0.113.9", "net:fd40::/48", "net:10.40.0.0/16", "net:10.41.0.0/16", "full", "lan"], "tokens: servers first, most specific first, full tunnel last (\(down))")
+    let strictT = try! KillSwitch.tokens(for: [(ta, ra, nil)], servers: [], exceptions: ["192.168.50.0/24"], resolvers: ["9.9.9.9"], strict: true)
+    check(!strictT.contains("lan") && strictT.contains("allow:192.168.50.0/24") && strictT.contains("dns:9.9.9.9"), "strict mode: no LAN; exceptions and resolvers explicit (\(strictT))")
+    let tc = Tunnel(name: "c", path: dir + "/a.conf")
+    check((try? KillSwitch.tokens(for: [(ta, ra, nil), (tc, ra, nil)], servers: [])) == nil, "two protected full tunnels are refused")
+    let up = try! KillSwitch.tokens(for: [(ta, ra, "utun7"), (tb, rb, nil)], servers: [])
+    check(up.contains("net:10.40.0.0/16@utun7") && up.contains("net:10.41.0.0/16") && up.contains("full@utun7"), "an up tunnel's networks are bound to its own interface (\(up))")
     func ksPrint(_ tokens: [String]) -> (Int32, String) {
         let p = Process(), pipe = Pipe(); p.executableURL = URL(fileURLWithPath: "/bin/bash")
         p.arguments = ["-c", KillSwitch.script, "ks", "--print"] + tokens; p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
@@ -269,14 +273,20 @@ do {
     }
     // Another tunnel covering the same network (10.0.0.0/8 via utun5) must not carry a protected narrower one.
     let nested = ksPrint(["net:10.40.0.0/16", "net:10.0.0.0/8@utun5"]).1.split(separator: "\n").map(String.init)
-    check(nested == ["pass out quick on lo0 all", "block return out quick inet from any to 10.40.0.0/16",
-                     "pass out quick on utun5 inet from any to 10.0.0.0/8", "block return out quick inet from any to 10.0.0.0/8"],
+    check(nested == ["pass out quick on lo0 all no state", "block return out quick inet from any to 10.40.0.0/16",
+                     "pass out quick on utun5 inet from any to 10.0.0.0/8 no state", "block return out quick inet from any to 10.0.0.0/8"],
           "pf rules: a down tunnel's network is blocked everywhere, even inside a broader tunnel (\(nested))")
-    let fullDown = ksPrint(["allow:203.0.113.9", "full"]).1
-    check(fullDown.contains("pass out quick inet from any to 203.0.113.9") && fullDown.contains("port 53") && fullDown.hasSuffix("block return out quick all\n")
-          && !fullDown.contains(" on en"), "pf rules: full tunnel down blocks all but the server, LAN and DNS, on any interface")
-    let fullUp = ksPrint(["full@utun9"]).1
-    check(fullUp.contains("pass out quick on utun9 all") && !fullUp.contains("port 53"), "pf rules: full tunnel up allows only its interface (no DNS bypass)")
+    let fullDown = ksPrint(["allow:203.0.113.9", "full", "lan", "dns:9.9.9.9"]).1
+    check(fullDown.contains("pass out quick inet from any to 203.0.113.9 no state") && fullDown.contains("to 9.9.9.9 port 53")
+          && !fullDown.contains("to any port 53") && fullDown.contains("192.168.0.0/16") && fullDown.hasSuffix("block return out quick all\n")
+          && !fullDown.contains(" on en"), "pf rules: full tunnel down: server, LAN and only the allowed resolver, on any interface")
+    let fullStrict = ksPrint(["full"]).1
+    check(!fullStrict.contains("192.168.0.0/16") && !fullStrict.contains("port 53 "), "pf rules: strict full tunnel: no LAN, no DNS")
+    let fullUp = ksPrint(["full@utun9", "dns:9.9.9.9"]).1
+    check(fullUp.contains("pass out quick on utun9 all no state") && !fullUp.contains("port 53"), "pf rules: full tunnel up allows only its interface (no DNS bypass)")
+    check(!ksPrint(["net:10.0.0.0/8@utun5", "full@utun9", "lan", "allow:1.2.3.4"]).1.split(separator: "\n").contains { $0.hasPrefix("pass") && !$0.hasSuffix("no state") },
+          "every pass rule is stateless (nothing it allowed outlives a policy change)")
+    check(ksPrint(["dns:1.2.3.4;id"]).0 == 2 && ksPrint(["allow:10.0.0.0/99x"]).0 == 2, "resolvers and exceptions validated")
     check(ksPrint(["net:10.0.0.0/8@en0"]).0 == 2 && ksPrint(["full@lo0"]).0 == 2 && ksPrint(["allow:1.2.3.4;id"]).0 == 2, "only utun interfaces and real addresses are accepted")
     check(bashN(KillSwitch.script) && KillSwitch.command(["net:10.40.0.0/16"]).contains("'net:10.40.0.0/16'"), "kill switch script parses, tokens quoted")
     let bad = Process(); bad.executableURL = URL(fileURLWithPath: "/bin/bash"); bad.arguments = ["-c", KillSwitch.script, "ks", "net:10.0.0.0/8;rm"]
@@ -455,6 +465,47 @@ do {
     check(uapiReply("listen_port=1\nerrno=0\n") == nil, "UAPI reply without its terminator rejected")
     check(uapiReply("listen_port=1\n") == nil, "UAPI reply without errno rejected")
     check(uapiReply("errno=22\n\n") == nil, "UAPI error reported")
+}
+
+print("global DNS: verified restore, damaged backups")
+do {
+    let base = NSTemporaryDirectory() + "gdns-\(UUID().uuidString.prefix(6))"
+    try! FileManager.default.createDirectory(atPath: base + "/svc", withIntermediateDirectories: true)
+    // fake networksetup: one service "Wi-Fi"; settings in files; FAIL file makes -set* fail
+    let fake = base + "/networksetup"
+    try! """
+    #!/bin/bash
+    D=\(base)/svc
+    case "$1" in
+      -listallnetworkservices) printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n' ;;
+      -getdnsservers) [ -s $D/dns ] && cat $D/dns || echo "There aren't any DNS Servers set on $2." ;;
+      -getsearchdomains) [ -s $D/search ] && cat $D/search || echo "There aren't any Search Domains set on $2." ;;
+      -setdnsservers) [ -e \(base)/FAIL ] && exit 1; shift 2; if [ "$1" = Empty ]; then : > $D/dns; else printf '%s\n' "$@" > $D/dns; fi ;;
+      -setsearchdomains) [ -e \(base)/FAIL ] && exit 1; shift 2; if [ "$1" = Empty ]; then : > $D/search; else printf '%s\n' "$@" > $D/search; fi ;;
+    esac
+    """.write(toFile: fake, atomically: true, encoding: .utf8)
+    chmod(fake, 0o755)
+    let (oldDir, oldTool) = (GlobalDNS.dir, GlobalDNS.networksetup)
+    GlobalDNS.dir = base + "/db"; GlobalDNS.networksetup = fake
+    try! "9.9.9.9\n".write(toFile: base + "/svc/dns", atomically: true, encoding: .utf8)
+    try! "home.test\n".write(toFile: base + "/svc/search", atomically: true, encoding: .utf8)
+    check(GlobalDNS.set("Wi-Fi", .init(servers: ["10.0.0.53"], search: ["corp"])) && GlobalDNS.current("Wi-Fi") == .init(servers: ["10.0.0.53"], search: ["corp"]),
+          "set is verified by reading back")
+    var st = GlobalDNS.Store(original: ["Wi-Fi": .init(servers: ["9.9.9.9"], search: ["home.test"])], owners: [])
+    FileManager.default.createFile(atPath: base + "/FAIL", contents: nil)
+    check((try? GlobalDNS.settle(&st)) == nil && FileManager.default.fileExists(atPath: GlobalDNS.path), "a failed restore keeps the backup")
+    try? FileManager.default.removeItem(atPath: base + "/FAIL")
+    _ = GlobalDNS.repair()
+    check(!FileManager.default.fileExists(atPath: GlobalDNS.path) && GlobalDNS.current("Wi-Fi") == .init(servers: ["9.9.9.9"], search: ["home.test"]),
+          "repair retries: servers and search domains restored, then the backup is removed")
+    try! FileManager.default.createDirectory(atPath: GlobalDNS.dir, withIntermediateDirectories: true)
+    try! "{ not json".write(toFile: GlobalDNS.path, atomically: true, encoding: .utf8)
+    let taken = (try? GlobalDNS.take(name: "x", iface: "utun99", servers: ["1.1.1.1"], search: [])) != nil
+    check(!taken && GlobalDNS.current("Wi-Fi")?.servers == ["9.9.9.9"], "a damaged backup blocks DNS changes")
+    check(GlobalDNS.repair().contains("damaged") && FileManager.default.fileExists(atPath: GlobalDNS.path)
+          && GlobalDNS.repair(reset: true).contains("removed") && !FileManager.default.fileExists(atPath: GlobalDNS.path), "only --reset drops a damaged backup")
+    GlobalDNS.dir = oldDir; GlobalDNS.networksetup = oldTool
+    try? FileManager.default.removeItem(atPath: base)
 }
 
 print("traffic history")

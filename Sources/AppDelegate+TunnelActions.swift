@@ -380,8 +380,22 @@ extension AppDelegate {
 extension AppDelegate {
     @objc func toggleKillSwitch(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
+        let before = KillSwitch.tunnels
         if KillSwitch.tunnels.contains(name) { KillSwitch.tunnels.remove(name) } else { KillSwitch.tunnels.insert(name) }
+        // a policy that can't be built (two full tunnels) is refused right away, not after a password prompt
+        if case .failure(let e) = Result(catching: { try KillSwitch.currentTokens() }), e is KillSwitch.PolicyError,
+           e.localizedDescription.hasPrefix("only one full tunnel") {
+            KillSwitch.tunnels = before
+            alert("Can't protect \(name)", e.localizedDescription)
+            return
+        }
         reapplyKillSwitch()
+    }
+
+    @objc func toggleKillSwitchStrict() {
+        KillSwitch.strict.toggle()
+        Log.info("kill switch strict mode: \(KillSwitch.strict)")
+        if !KillSwitch.tunnels.isEmpty { reapplyKillSwitch() }
     }
 
     @objc func reapplyKillSwitch() {

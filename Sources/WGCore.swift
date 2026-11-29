@@ -189,10 +189,12 @@ enum WGCore {
         var routes: [String] = []           // added by us (verified)
         var endpointRoutes: [String] = []   // server host routes we added (ones that already existed aren't ours)
         var gateway4: String?, gateway6: String?
+        var network: String?                // default routes (gateway + interface, both families) when routes were set
         var full4 = false, full6 = false
         var preDown: [String] = [], postDown: [String] = []
         var globalDNS = false               // owns an entry in GlobalDNS
         var wgPID: Int32?, monitorPID: Int32?
+        var wgStarted: Date?, wgPath: String?   // wireguard-go's start time and executable, to recognise it later
         var started = Date()
     }
 
@@ -264,6 +266,14 @@ enum WGCore {
     static func routeTable(_ fam: String) -> [[String]] {
         let out: String = (try? run(["/usr/sbin/netstat", "-nr", "-f", fam], allowFail: true)) ?? ""
         return out.split(separator: "\n").map { line -> [String] in line.split(separator: " ").map(String.init) }
+    }
+
+    /// What the way out looks like: each family's default gateway and the interface it's on. Wi-Fi to Ethernet
+    /// with the same router address still changes this.
+    static func networkSignature() -> String {
+        ["inet", "inet6"].map { fam in
+            routeTable(fam).first { $0.count > 3 && $0[0] == "default" && !$0[1].hasPrefix("link#") }.map { "\($0[1])%\($0[3])" } ?? "-"
+        }.joined(separator: " ")
     }
 
     static func defaultGateways() -> (String?, String?) {
@@ -371,6 +381,7 @@ enum WGCore {
 
         // 1. interface: wireguard-go writes the utun name to WG_TUN_NAME_FILE once it's ready
         let wgPID = try spawnWireguardGo(wireguardGo, nameFile: nameFile)
+        let wgStarted = processInfo(wgPID)?.started
         var ifname: String?
         for _ in 0..<50 { if let i = iface(name) { ifname = i; break }; Thread.sleep(forTimeInterval: 0.1) }
         guard let i = ifname else { kill(wgPID, SIGTERM); throw wgErr("wireguard-go didn't create an interface") }
@@ -378,7 +389,8 @@ enum WGCore {
         // wg-quick's runtime file too: split-DNS hooks already written into configs check it.
         FileManager.default.createFile(atPath: "\(sockDir)/\(name).name", contents: Data((i + "\n").utf8))
         print("[+] Interface for \(name) is \(i)")
-        var state = State(iface: i, preDown: cfg.preDown, postDown: cfg.postDown, wgPID: wgPID)
+        var state = State(iface: i, preDown: cfg.preDown, postDown: cfg.postDown, wgPID: wgPID,
+                          wgStarted: wgStarted, wgPath: (wireguardGo as NSString).resolvingSymlinksInPath)
         try saveState(state, name: name)   // from here on, a failure or crash leaves enough to undo it
         do {
             try hooks(cfg.preUp, iface: i, name: name, strict: true)
@@ -418,6 +430,7 @@ enum WGCore {
                 state.globalDNS = true
                 try saveState(state, name: name)
             }
+            state.network = networkSignature()
             // 6. keep server routes (and global DNS) right when the network changes
             if r.full4 || r.full6 || !cfg.dns.isEmpty {
                 let m = Process()
@@ -433,7 +446,9 @@ enum WGCore {
             print("[!] \(error.localizedDescription); undoing")
             state.preDown = []   // PreDown/PostDown belong to a tunnel that came up; this one didn't
             state.postDown = []
-            try? teardown(state, name: name)
+            do { try teardown(state, name: name) } catch let undo {
+                throw wgErr("\(error.localizedDescription); undoing it also failed: \(undo.localizedDescription) (the state is kept: run `wgtoggle down \(name)`)")
+            }
             throw error
         }
     }
@@ -449,27 +464,41 @@ enum WGCore {
     }
 
     /// Direct routes to the servers via the current default gateway, so a full tunnel doesn't route itself.
-    /// A host route that already exists (another tunnel to the same server, a multi-hop route) is left alone
-    /// and isn't recorded as ours.
+    /// Several tunnels can use the same server: the route is shared (owners recorded in `endpoints.json`) and
+    /// removed with its last owner. A gateway change replaces it in place (`route change`), so a failed update
+    /// leaves the previous route working. A host route WGToggle didn't add (multi-hop, the user) is left alone.
     static func setEndpointRoutes(_ state: inout State, cfg: WGConfig) throws {
         let (g4, g6) = defaultGateways()
-        for ep in state.endpointRoutes { _ = exec(["/sbin/route", "-q", "-n", "delete", ep.contains(":") ? "-inet6" : "-inet", "-host", ep]) }
-        state.endpointRoutes = []
+        var owners = EndpointRoutes.load()
+        var mine: [String] = []
         for e in cfg.peers.compactMap(\.endpoint) {
             guard let host = splitEndpoint(e)?.host, let ip = resolve(host) else { continue }
             let v6 = ip.contains(":")
             guard v6 ? state.full6 : state.full4 else { continue }
             let fam = v6 ? "-inet6" : "-inet"
-            let add: (status: Int32, out: String)
-            if let g = v6 ? g6 : g4 {
-                add = exec(["/sbin/route", "-q", "-n", "add", fam, "-host", ip, "-gateway", g])
-            } else {   // no way out: blackhole rather than loop through ourselves
-                add = exec(["/sbin/route", "-q", "-n", "add", fam, "-host", ip, v6 ? "::1" : "127.0.0.1", "-blackhole"])
+            let target = (v6 ? g6 : g4).map { ["-gateway", $0] } ?? [v6 ? "::1" : "127.0.0.1", "-blackhole"]
+            let ours = owners[ip] != nil || state.endpointRoutes.contains(ip)
+            if ours {
+                let ch = exec(["/sbin/route", "-q", "-n", "change", fam, "-host", ip] + target)
+                if ch.status != 0, exec(["/sbin/route", "-q", "-n", "add", fam, "-host", ip] + target).status != 0 {
+                    throw wgErr("route to server \(ip): \(ch.out.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
+            } else {
+                let add = exec(["/sbin/route", "-q", "-n", "add", fam, "-host", ip] + target)
+                if add.status != 0 {
+                    if add.out.contains("File exists") { continue }   // someone else's route: not ours to manage
+                    throw wgErr("route to server \(ip): \(add.out.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
             }
-            if add.status == 0 { state.endpointRoutes.append(ip) }
-            else if !add.out.contains("File exists") { throw wgErr("route to server \(ip): \(add.out.trimmingCharacters(in: .whitespacesAndNewlines))") }
+            owners[ip, default: []].insert(state.iface)
+            mine.append(ip)
         }
+        // servers this tunnel no longer uses
+        for ip in state.endpointRoutes where !mine.contains(ip) { EndpointRoutes.release(ip, owner: state.iface, in: &owners) }
+        state.endpointRoutes = mine
         state.gateway4 = g4; state.gateway6 = g6
+        state.network = networkSignature()
+        EndpointRoutes.save(owners)
     }
 
     static func statePath(_ name: String) -> String { "\(runDir)/\(name).state" }
@@ -488,22 +517,24 @@ enum WGCore {
     static func down(name: String) throws {
         guard isValidName(name) else { throw wgErr("invalid tunnel name") }
         if let s = loadState(name) { try teardown(s, name: name); return }
-        // No state: started by wg-quick (WGToggle 1.15 and older), which knows best how to undo itself
-        // (its DNS changes included). Without wg-quick, clean up by interface.
+        // No state: started by wg-quick (WGToggle 1.15 and older) or a crashed connect. Clean up by interface.
+        // wg-quick itself isn't run: as root, only root-owned tools are.
         let legacyFile = "\(sockDir)/\(name).name"
         let legacy = (try? String(contentsOfFile: legacyFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         let ours = (try? String(contentsOfFile: "\(runDir)/\(name).name", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let i = ours ?? legacy, i.range(of: "^utun[0-9]+$", options: .regularExpression) != nil else { throw wgErr("\(name) isn't up") }
-        if ours == nil, let conf = configPathFor(name),
-           let wq = ["/opt/homebrew/bin/wg-quick", "/usr/local/bin/wg-quick"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
-           let bash = ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-            print("[#] \(name) was started by wg-quick: letting wg-quick take it down")
-            let r = exec([bash, wq, "down", conf])
-            print(r.out, terminator: "")
-            if r.status == 0 && !ifaceExists(i) { return }
-        }
-        if ours == nil { print("[!] \(name) was started by wg-quick and wg-quick isn't installed: DNS it set (if any) may need `networksetup -setdnsservers <service> Empty`") }
+        if ours == nil { print("[!] \(name) was started by wg-quick: if its config set DNS =, check System Settings → Network → DNS afterwards") }
         try teardown(State(iface: i), name: name)
+    }
+
+    /// The PID is still the wireguard-go this tunnel started: same name, same executable, same start time
+    /// (to the millisecond), so a reused PID or another tunnel's wireguard-go is never signalled.
+    static func isOurWireguardGo(_ pid: Int32, _ s: State) -> Bool {
+        guard let p = processInfo(pid), p.comm == "wireguard-go", let started = s.wgStarted,
+              abs(p.started.timeIntervalSince(started)) < 0.01 else { return false }
+        var buf = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
+        return s.wgPath == nil || (String(cString: buf) as NSString).resolvingSymlinksInPath == s.wgPath
     }
 
     /// Undoes everything in `s`. The state file stays until the interface is really gone, so a failed
@@ -514,14 +545,19 @@ enum WGCore {
         s.preDown = []
         if let pid = s.monitorPID, let p = processInfo(pid), p.started <= s.started.addingTimeInterval(60),
            ["WGToggle", "wgtoggle-root"].contains(p.comm) { kill(pid, SIGTERM) }
-        if s.globalDNS { GlobalDNS.release(name: name); s.globalDNS = false }
+        if s.globalDNS {
+            do { try GlobalDNS.release(name: name) } catch { print("[!] \(error.localizedDescription)") }
+            s.globalDNS = false   // ownership is gone either way; a failed restore is retried by the next release or dns repair
+        }
         // every route through the interface (ours and any a hook added), then the server routes we added
         for fam in ["inet", "inet6"] {
             for f in routeTable(fam) where f.count > 3 && f.contains(s.iface) && f[0] != "Destination" {
                 _ = exec(["/sbin/route", "-q", "-n", "delete", "-\(fam)", f[0]])
             }
         }
-        for ep in s.endpointRoutes { _ = exec(["/sbin/route", "-q", "-n", "delete", ep.contains(":") ? "-inet6" : "-inet", "-host", ep]) }
+        var owners = EndpointRoutes.load()
+        for ep in s.endpointRoutes { EndpointRoutes.release(ep, owner: s.iface, in: &owners) }
+        EndpointRoutes.save(owners)
         s.endpointRoutes = []
         // removing the UAPI socket makes wireguard-go close the interface and exit
         try? FileManager.default.removeItem(atPath: "\(sockDir)/\(s.iface).sock")
@@ -530,7 +566,7 @@ enum WGCore {
             while ifaceExists(s.iface) && t < seconds { Thread.sleep(forTimeInterval: 0.1); t += 0.1 }
             return !ifaceExists(s.iface)
         }
-        if !gone(3), let pid = s.wgPID, processInfo(pid)?.comm == "wireguard-go" {
+        if !gone(3), let pid = s.wgPID, isOurWireguardGo(pid, s) {
             kill(pid, SIGTERM)
             if !gone(2) { kill(pid, SIGKILL); _ = gone(2) }
         }
@@ -560,12 +596,11 @@ enum WGCore {
             guard buffer.contains(0x0A), Date().timeIntervalSince(last) > 1 else { continue }
             buffer.removeAll(); last = Date()
             guard let snapshot = loadState(name), ifaceExists(snapshot.iface) else { break }
-            let (g4, g6) = defaultGateways()
-            guard g4 != snapshot.gateway4 || g6 != snapshot.gateway6 else { continue }
+            guard networkSignature() != snapshot.network else { continue }
             _ = withRootLock {
                 guard var s = loadState(name), let path = configPathFor(name),
                       let cfg = try? WGConfig.parse((try? String(contentsOfFile: path, encoding: .utf8)) ?? "") else { return }
-                if s.full4 || s.full6 { try? setEndpointRoutes(&s, cfg: cfg) } else { s.gateway4 = g4; s.gateway6 = g6 }
+                if s.full4 || s.full6 { try? setEndpointRoutes(&s, cfg: cfg) } else { s.network = networkSignature() }
                 try? saveState(s, name: name)
                 if s.globalDNS { GlobalDNS.reapply() }
             }
@@ -636,7 +671,7 @@ enum WGCore {
                 try down(name: args[1])
             case "status": print(status())
             case "monitor": if args.count >= 2 { monitor(name: args[1]) }
-            case "dns-repair": print(GlobalDNS.repair())
+            case "dns-repair": print(GlobalDNS.repair(reset: args.dropFirst().contains("--reset")))
             default: throw wgErr("usage: wgcore up|down|status|monitor|dns-repair")
             }
             return 0
@@ -647,21 +682,52 @@ enum WGCore {
     }
 }
 
+/// Owners (tunnel interfaces) of the server host routes WGToggle added; root-only, in the runtime folder (routes
+/// don't survive a reboot either).
+enum EndpointRoutes {
+    static var path: String { WGCore.runDir + "/endpoints.json" }
+    static func load() -> [String: Set<String>] {
+        FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode([String: Set<String>].self, from: $0) } ?? [:]
+    }
+    static func save(_ o: [String: Set<String>]) {
+        guard let d = try? JSONEncoder().encode(o) else { return }
+        FileManager.default.createFile(atPath: path, contents: d, attributes: [.posixPermissions: 0o600])
+    }
+    /// Drops one owner; the last one out deletes the route.
+    static func release(_ ip: String, owner: String, in o: inout [String: Set<String>]) {
+        o[ip]?.remove(owner)
+        o[ip] = o[ip].flatMap { $0.filter(WGCore.ifaceExists).isEmpty ? nil : $0.filter(WGCore.ifaceExists) }
+        if o[ip] == nil { _ = WGCore.exec(["/sbin/route", "-q", "-n", "delete", ip.contains(":") ? "-inet6" : "-inet", "-host", ip]) }
+    }
+}
+
 // MARK: Global DNS (a config's `DNS =`), shared between tunnels
 
 /// macOS keeps per-service DNS servers and search domains across reboots, so what they were before WGToggle
 /// changed them is kept in /var/db (not /var/run). Tunnels that set global DNS are owners in a stack: the
 /// newest live owner's settings apply; when the last one goes (or isn't running anymore after a crash or a
 /// reboot), the original servers and search domains are put back. Same idea as the split-DNS markers.
+/// - A service is only changed once its original settings were read and saved.
+/// - Restoring is checked by reading the settings back; the backup file is only removed when every service
+///   matches. Otherwise it stays, and the next disconnect or `dns repair` tries again.
+/// - A backup file that can't be read (damaged) stops all changes until `dns repair --reset`.
 enum GlobalDNS {
-    static let dir = "/var/db/wgtoggle-globaldns"
+    nonisolated(unsafe) static var dir = "/var/db/wgtoggle-globaldns"            // tests use a temp folder
+    nonisolated(unsafe) static var networksetup = "/usr/sbin/networksetup"       // tests use a fake
     static var path: String { dir + "/state.json" }
 
     struct Saved: Codable, Equatable { var servers: [String]; var search: [String] }
     struct Owner: Codable { var name: String; var iface: String; var servers: [String]; var search: [String] }
     struct Store: Codable { var original: [String: Saved] = [:]; var owners: [Owner] = [] }
 
-    static func load() -> Store? { FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(Store.self, from: $0) } }
+    enum Loaded { case missing, ok(Store), damaged }
+
+    static func load() -> Loaded {
+        guard let d = FileManager.default.contents(atPath: path) else { return .missing }
+        return (try? JSONDecoder().decode(Store.self, from: d)).map(Loaded.ok) ?? .damaged
+    }
+
+    static let damagedMessage = "the global DNS backup (\(dir)/state.json) is damaged, so WGToggle won't change DNS settings; check System Settings → Network → DNS, then run `wgtoggle dns repair --reset`"
 
     static func save(_ s: Store) throws {
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -671,13 +737,13 @@ enum GlobalDNS {
     }
 
     static func services() -> [String] {
-        WGCore.exec(["/usr/sbin/networksetup", "-listallnetworkservices"]).out.split(separator: "\n").dropFirst()
+        WGCore.exec([networksetup, "-listallnetworkservices"]).out.split(separator: "\n").dropFirst()
             .map { String($0.hasPrefix("*") ? $0.dropFirst() : $0) }
     }
 
-    /// One line per value; macOS's "There aren't any …" means none (written back as "Empty").
+    /// One line per value; macOS's "There aren't any …" means none ("Empty", which is also how it's written back).
     static func values(_ flag: String, _ svc: String) -> [String]? {
-        let r = WGCore.exec(["/usr/sbin/networksetup", flag, svc])
+        let r = WGCore.exec([networksetup, flag, svc])
         guard r.status == 0, !r.out.contains("Error") else { return nil }
         if r.out.contains("There aren't any") { return ["Empty"] }
         let v = r.out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -689,49 +755,79 @@ enum GlobalDNS {
         return Saved(servers: s, search: d)
     }
 
-    static func set(_ svc: String, _ v: Saved) {
-        _ = WGCore.exec(["/usr/sbin/networksetup", "-setdnsservers", svc] + (v.servers.isEmpty ? ["Empty"] : v.servers))
-        _ = WGCore.exec(["/usr/sbin/networksetup", "-setsearchdomains", svc] + (v.search.isEmpty ? ["Empty"] : v.search))
+    /// Sets and reads back: true only if the service now has exactly these settings.
+    @discardableResult
+    static func set(_ svc: String, _ v: Saved) -> Bool {
+        let servers = v.servers.isEmpty ? ["Empty"] : v.servers, search = v.search.isEmpty ? ["Empty"] : v.search
+        guard WGCore.exec([networksetup, "-setdnsservers", svc] + servers).status == 0,
+              WGCore.exec([networksetup, "-setsearchdomains", svc] + search).status == 0 else { return false }
+        return current(svc) == Saved(servers: servers, search: search)
     }
 
     static func live(_ o: Owner) -> Bool { WGCore.iface(o.name) == o.iface }
 
-    /// Records originals for services not seen yet, then applies the newest live owner (or restores).
+    /// Applies the newest live owner to every backed-up service, or restores the originals when none is left.
+    /// Throws if a restore didn't take (the backup is kept for the next attempt).
     static func settle(_ st: inout Store) throws {
         st.owners.removeAll { !live($0) }
         guard let top = st.owners.last else {
-            for (svc, v) in st.original { set(svc, v) }
+            let failed = st.original.filter { !set($0.key, $0.value) }.map(\.key).sorted()
+            guard failed.isEmpty else {
+                try save(st)
+                throw wgErr("couldn't restore DNS for \(failed.joined(separator: ", ")); the backup is kept, `wgtoggle dns repair` retries")
+            }
             try? FileManager.default.removeItem(atPath: path)
             return
         }
-        for svc in services() where st.original[svc] == nil { if let c = current(svc) { st.original[svc] = c } }
+        backUpNewServices(&st)
         try save(st)
-        for svc in services() { set(svc, Saved(servers: top.servers, search: top.search)) }
+        let failed = st.original.keys.filter { !set($0, Saved(servers: top.servers, search: top.search)) }.sorted()
+        if !failed.isEmpty { print("[!] couldn't set DNS for \(failed.joined(separator: ", "))") }
+    }
+
+    /// Services seen for the first time get their settings saved; one whose settings can't be read isn't touched.
+    static func backUpNewServices(_ st: inout Store) {
+        for svc in services() where st.original[svc] == nil {
+            if let c = current(svc) { st.original[svc] = c } else { print("[!] can't read DNS settings of \(svc); leaving it alone") }
+        }
     }
 
     static func take(name: String, iface: String, servers: [String], search: [String]) throws {
-        var st = load() ?? Store()
-        for svc in services() where st.original[svc] == nil { if let c = current(svc) { st.original[svc] = c } }
+        var st: Store
+        switch load() {
+        case .damaged: throw wgErr(damagedMessage)
+        case .missing: st = Store()
+        case .ok(let s): st = s
+        }
+        backUpNewServices(&st)
+        guard !st.original.isEmpty else { throw wgErr("couldn't read any network service's DNS settings, so none were changed") }
         try save(st)   // originals are on disk before anything changes
         st.owners.removeAll { $0.name == name }
         st.owners.append(Owner(name: name, iface: iface, servers: servers, search: search))
         try settle(&st)
     }
 
-    static func release(name: String) {
-        guard var st = load() else { return }
+    static func release(name: String) throws {
+        guard case .ok(var st) = load() else { return }
         st.owners.removeAll { $0.name == name }
-        try? settle(&st)
+        try settle(&st)
     }
 
-    static func reapply() { if var st = load() { try? settle(&st) } }
+    static func reapply() { if case .ok(var st) = load() { try? settle(&st) } }
 
     /// After a crash or reboot: drop owners that aren't running and restore when none is left.
-    static func repair() -> String {
-        guard var st = load() else { return "global DNS: nothing to repair" }
-        let before = st.owners.count
-        try? settle(&st)
-        let left = load()?.owners.count ?? 0
-        return left == 0 ? "global DNS: restored the original settings" : "global DNS: \(left) tunnel(s) still own it (\(before - left) stale removed)"
+    static func repair(reset: Bool = false) -> String {
+        switch load() {
+        case .missing: return "global DNS: nothing to repair"
+        case .damaged:
+            guard reset else { return "global DNS: " + damagedMessage }
+            try? FileManager.default.removeItem(atPath: path)
+            return "global DNS: damaged backup removed (DNS settings left as they are)"
+        case .ok(var st):
+            let before = st.owners.count
+            do { try settle(&st) } catch { return "global DNS: \(error.localizedDescription)" }
+            if case .ok(let after) = load() { return "global DNS: \(after.owners.count) tunnel(s) still own it (\(before - after.owners.count) stale removed)" }
+            return "global DNS: restored the original settings"
+        }
     }
 }

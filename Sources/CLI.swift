@@ -16,7 +16,8 @@ enum CLI {
           routes [--json]       networks each tunnel sends through the VPN
           conflicts             overlapping routes, default routes, shared DNS domains
           dns                   active split-DNS resolvers (/etc/resolver)
-          dns repair            clean up resolvers left by crashed tunnels or a reboot
+          dns repair [--reset]  clean up resolvers and global DNS left by crashed tunnels or a reboot
+                                (--reset: drop a damaged global-DNS backup after checking your DNS settings)
           import FILE [NAME]    add a WireGuard .conf or OpenVPN .ovpn (referenced files are inlined)
           hop NAME [VIA|--clear]  multi-hop: connect NAME through VIA
           keys [on|off]         keep private keys in the Keychain instead of the config files
@@ -91,14 +92,15 @@ enum CLI {
             return !found.isEmpty ? 1 : skipped.isEmpty ? 0 : 4
         case "dns" where rest.first == "repair":
             return withLock {
-                Log.info("cli: dns repair")
-                if Helper.isInstalled && Helper.installedVersion >= 4 {
-                    do { print(try Helper.run(["dns-repair"]), terminator: ""); return 0 }
+                let reset = rest.contains("--reset")   // after checking DNS settings: drop a damaged global-DNS backup
+                Log.info("cli: dns repair\(reset ? " --reset" : "")")
+                if Helper.isInstalled && Helper.installedVersion >= (reset ? 15 : 4) {
+                    do { print(try Helper.run([reset ? "dns-reset" : "dns-repair"]), terminator: ""); return 0 }
                     catch { fputs("\(error.localizedDescription)\n", stderr); return 1 }
                 }
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-                p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock, "/bin/bash", "-c", #"/bin/bash -c "$1"; "$0" wgcore dns-repair"#,
+                p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock, "/bin/bash", "-c", reset ? #""$0" wgcore dns-repair --reset"# : #"/bin/bash -c "$1"; "$0" wgcore dns-repair"#,
                                Bundle.main.executablePath ?? CommandLine.arguments[0], SplitDNS.repairScript()]
                 do { try p.run() } catch { return 1 }
                 p.waitUntilExit()
@@ -211,8 +213,32 @@ enum CLI {
             default: fputs("usage: wgtoggle keys [status | on | off]\n", stderr); return 2
             }
         case "killswitch":
-            // killswitch [status] | on NAME… | off NAME… | apply | disable
+            // killswitch [status] | on NAME… | off NAME… | apply | disable | mode standard|strict
+            //            | allow NET… | disallow NET… | resolver add|remove IP…
             let sub = rest.first ?? "status"
+            if ["mode", "allow", "disallow", "resolver"].contains(sub) {
+                let args = Array(rest.dropFirst())
+                switch sub {
+                case "mode":
+                    guard let m = args.first, ["standard", "strict"].contains(m) else { fputs("usage: wgtoggle killswitch mode standard|strict\n", stderr); return 2 }
+                    KillSwitch.strict = m == "strict"
+                case "allow", "disallow":
+                    guard !args.isEmpty, args.allSatisfy({ parseCIDR($0) != nil }) else { fputs("wgtoggle killswitch: give networks like 192.168.50.0/24\n", stderr); return 2 }
+                    KillSwitch.exceptions = sub == "allow" ? Array(Set(KillSwitch.exceptions + args)).sorted() : KillSwitch.exceptions.filter { !args.contains($0) }
+                default:
+                    guard args.count >= 2, ["add", "remove"].contains(args[0]), args.dropFirst().allSatisfy(Hops.isIP) else {
+                        fputs("usage: wgtoggle killswitch resolver add|remove IP…\n", stderr); return 2
+                    }
+                    let ips = Array(args.dropFirst())
+                    KillSwitch.resolvers = args[0] == "add" ? Array(Set(KillSwitch.resolvers + ips)).sorted() : KillSwitch.resolvers.filter { !ips.contains($0) }
+                }
+                print("mode: \(KillSwitch.strict ? "strict" : "standard"); exceptions: \(KillSwitch.exceptions.joined(separator: ", ").isEmpty ? "none" : KillSwitch.exceptions.joined(separator: ", ")); DNS resolvers while down: \(KillSwitch.resolvers.joined(separator: ", ").isEmpty ? "none" : KillSwitch.resolvers.joined(separator: ", "))")
+                guard !KillSwitch.tunnels.isEmpty else { return 0 }
+                return withLock {
+                    do { print(try KillSwitch.apply(asRoot: sudoRoot), terminator: ""); return 0 }
+                    catch { fputs("\(error.localizedDescription)\n", stderr); return 1 }
+                }
+            }
             let names = Array(rest.dropFirst())
             let known = Set(listTunnels().map(\.name))
             if let bad = names.first(where: { !known.contains($0) }) { fputs("wgtoggle killswitch: no tunnel named \(bad)\n", stderr); return 2 }
@@ -221,12 +247,26 @@ enum CLI {
                 print("protected tunnels: \(KillSwitch.tunnels.sorted().joined(separator: ", ").isEmpty ? "none" : KillSwitch.tunnels.sorted().joined(separator: ", "))")
                 for n in KillSwitch.tunnels.sorted() { if let t = listTunnels().first(where: { $0.name == n }) { print("  \(n): \(KillSwitch.kind(t))") } }
                 print(KillSwitch.isActive ? "active, rules: \(KillSwitch.activeRules.joined(separator: " "))" : "not active")
+                print("mode: \(KillSwitch.strict ? "strict" : "standard")\(KillSwitch.exceptions.isEmpty ? "" : "; exceptions: " + KillSwitch.exceptions.joined(separator: ", "))\(KillSwitch.resolvers.isEmpty ? "" : "; DNS while down: " + KillSwitch.resolvers.joined(separator: ", "))")
                 return 0
-            case "on": KillSwitch.tunnels.formUnion(names)
+            case "on":
+                KillSwitch.tunnels.formUnion(names)
+                if case .failure(let e) = Result(catching: { try KillSwitch.currentTokens() }),
+                   e.localizedDescription.hasPrefix("only one full tunnel") {
+                    KillSwitch.tunnels.subtract(names)
+                    fputs("wgtoggle killswitch: \(e.localizedDescription)\n", stderr); return 1
+                }
             case "off": KillSwitch.tunnels.subtract(names)
+            case "verify":
+                // pf enabled, com.apple anchors evaluated, and our anchor exactly as loaded
+                do {
+                    let out = Helper.isInstalled && Helper.installedVersion >= 15
+                        ? try Helper.run(["killswitch-status"]) : try sudoRoot(KillSwitch.command(["--status"]))
+                    print(out, terminator: ""); return 0
+                } catch { fputs("kill switch not intact: \(error.localizedDescription)\n", stderr); return 1 }
             case "disable": KillSwitch.tunnels = []
             case "apply": break
-            default: fputs("usage: wgtoggle killswitch [status | on NAME… | off NAME… | apply | disable]\n", stderr); return 2
+            default: fputs("usage: wgtoggle killswitch [status | on NAME… | off NAME… | apply | disable | mode standard|strict | allow NET… | disallow NET… | resolver add|remove IP…]\n", stderr); return 2
             }
             return withLock {
                 do { print(try KillSwitch.apply(asRoot: sudoRoot), terminator: ""); return 0 }
