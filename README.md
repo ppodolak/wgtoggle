@@ -293,7 +293,7 @@ cd wgtoggle
 ./build.sh          # → build/WGToggle.app and build/WGToggle.dmg
 ```
 
-Run the tests with `Tests/run.sh` (`SANITIZE=thread Tests/run.sh` for Thread Sanitizer). `Tests/integration.sh` runs a real tunnel and the real helper install; it needs passwordless sudo, so it runs in CI. They cover config parsing, overlap checks, split-DNS conversion, QR decoding, version comparison and the helper's input checks.
+Run the tests with `Tests/run.sh` (`SANITIZE=thread Tests/run.sh` for Thread Sanitizer). `Tests/integration.sh` runs a real tunnel and the real helper install; it needs passwordless sudo, so it runs in CI on macOS 15, macOS 26 and Intel. They cover config parsing, overlap checks, split-DNS conversion, QR decoding, version comparison and the helper's input checks.
 
 CI (`.github/workflows/build.yml`) runs the tests and builds every push and pull request. Pushing a tag like `v1.4.0` builds with that version, publishes a GitHub Release with the DMG and its checksum, and updates the cask in [ppodolak/homebrew-tap](https://github.com/ppodolak/homebrew-tap) (needs a `TAP_TOKEN` secret with write access to that repo):
 

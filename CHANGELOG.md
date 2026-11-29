@@ -11,7 +11,7 @@
 - A slow statistics sample can't pile up behind the 5-second timer anymore (one at a time).
 
 ### Changed
-- CI runs the self-tests and the real integration test on macOS 14 and macOS 15.
+- CI runs the self-tests and the real integration test on macOS 15, macOS 26 and Intel (macOS 15). GitHub no longer offers macOS 13/14 runners, so those versions are built for but not tested.
 - Releases can be re-run safely: an existing release gets its files re-uploaded, and the cask is only committed when it actually changes.
 
 ## 1.14.2 - 2026-11-28
