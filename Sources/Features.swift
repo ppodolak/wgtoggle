@@ -273,3 +273,33 @@ enum ConnectivityCheck {
         return err == 0 ? (true, "connected, \(ms())") : (false, String(cString: strerror(err)))
     }
 }
+
+// MARK: - Links (wgtoggle://) for Shortcuts, Siri and scripts
+
+enum LinkAction: Equatable, CustomStringConvertible {
+    case up(String), down(String), toggle(String), profile(String), upAll, downAll
+    static let allowKey = "allowLinks"
+
+    static func parse(action: String, argument: String, tunnels: [String], profiles: [String]) -> LinkAction? {
+        switch action {
+        case "up", "connect": return tunnels.contains(argument) ? .up(argument) : nil
+        case "down", "disconnect": return tunnels.contains(argument) ? .down(argument) : nil
+        case "toggle": return tunnels.contains(argument) ? .toggle(argument) : nil
+        case "profile": return profiles.contains(argument) ? .profile(argument) : nil
+        case "up-all", "connect-all": return .upAll
+        case "down-all", "disconnect-all": return .downAll
+        default: return nil
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .up(let n): return "Connect \(n)"
+        case .down(let n): return "Disconnect \(n)"
+        case .toggle(let n): return "Toggle \(n)"
+        case .profile(let n): return "Switch to profile \(n)"
+        case .upAll: return "Connect all tunnels"
+        case .downAll: return "Disconnect all tunnels"
+        }
+    }
+}

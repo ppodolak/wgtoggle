@@ -84,9 +84,12 @@ enum KeyVault {
         guard let key = load(t.name) else {
             throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(t.name): its private key isn't in the Keychain anymore"])
         }
+        // mkdtemp fills in the template in place (0700, owned by us). Read the result from the buffer itself:
+        // the pointer it returns is only valid inside the call.
         var template = Array((NSTemporaryDirectory() + "wgtoggle-key.XXXXXX").utf8CString)
-        guard let dirPtr = mkdtemp(&template) else { throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "can't create a private temp folder"]) }
-        let dir = String(cString: dirPtr)   // mkdtemp: 0700, owned by us
+        let made = template.withUnsafeMutableBufferPointer { mkdtemp($0.baseAddress) != nil }
+        guard made else { throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "can't create a private temp folder"]) }
+        let dir = String(cString: template)
         let path = "\(dir)/\((t.path as NSString).lastPathComponent)"
         guard FileManager.default.createFile(atPath: path, contents: Data(merge(text, key: key).utf8), attributes: [.posixPermissions: 0o600]) else {
             try? FileManager.default.removeItem(atPath: dir)

@@ -44,6 +44,17 @@ jobs:
       - name: Tests under Thread Sanitizer
         run: SANITIZE=thread Tests/run.sh
 
+      - name: Tests under Address Sanitizer
+        run: SANITIZE=address Tests/run.sh
+
+      - name: App Intents tooling (diagnostic)
+        continue-on-error: true
+        run: |
+          xcode-select -p; xcodebuild -version || true
+          P=$(xcrun --find appintentsmetadataprocessor) && echo "processor: $P" && "$P" --help 2>&1 | head -80
+          ls "$(dirname "$(xcrun --find swiftc)")/../lib/swift" 2>/dev/null | head -5
+          find "$(xcode-select -p)/../" -name "*const*protocol*" -maxdepth 8 2>/dev/null | head
+
       - name: Strict concurrency check (Swift 6 rules)
         run: |
           out=$(swiftc -typecheck -strict-concurrency=complete -target arm64-apple-macos13 Sources/*.swift 2>&1 || true)

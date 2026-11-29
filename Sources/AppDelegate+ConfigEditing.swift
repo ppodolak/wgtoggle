@@ -15,9 +15,45 @@ extension AppDelegate {
         importFiles(panel.urls)
     }
 
-    /// Files dropped on the app icon / opened with the app.
+    /// Files dropped on the app icon / opened with the app, and wgtoggle:// links (Shortcuts, Siri, scripts).
     func application(_ sender: NSApplication, open urls: [URL]) {
-        importFiles(urls.filter { ["conf", "ovpn"].contains($0.pathExtension.lowercased()) })
+        for u in urls where u.scheme?.lowercased() == "wgtoggle" { handleLink(u) }
+        importFiles(urls.filter { $0.isFileURL && ["conf", "ovpn"].contains($0.pathExtension.lowercased()) })
+    }
+
+    /// wgtoggle://up/NAME, down/NAME, toggle/NAME, profile/NAME, up-all, down-all
+    func handleLink(_ url: URL) {
+        let action = (url.host ?? "").lowercased()
+        let arg = url.pathComponents.dropFirst().first.flatMap { $0.removingPercentEncoding } ?? ""
+        let tunnels = listTunnels()
+        guard let what = LinkAction.parse(action: action, argument: arg, tunnels: tunnels.map(\.name), profiles: Array(Profiles.all.keys)) else {
+            Log.warn("link ignored: \(url.absoluteString)")
+            Notify.error("Unknown WGToggle link", url.absoluteString)
+            return
+        }
+        // Any web page can open a link: confirm unless the user chose to always allow.
+        if !UserDefaults.standard.bool(forKey: LinkAction.allowKey) {
+            let a = NSAlert()
+            a.messageText = "Allow this WGToggle action?"
+            a.informativeText = "\(what.description)\n\nRequested by a link (\(url.absoluteString)), e.g. from Shortcuts or a script."
+            a.showsSuppressionButton = true
+            a.suppressionButton?.title = "Always allow links (for Shortcuts and Siri)"
+            a.addButton(withTitle: "Allow"); a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard a.runModal() == .alertFirstButtonReturn else { Log.info("link cancelled: \(url.absoluteString)"); return }
+            if a.suppressionButton?.state == .on { UserDefaults.standard.set(true, forKey: LinkAction.allowKey) }
+        }
+        Log.info("link: \(what.description)")
+        let byName = { (n: String) in tunnels.filter { $0.name == n } }
+        switch what {
+        case .up(let n): setState(byName(n), up: true)
+        case .down(let n): setState(byName(n), up: false)
+        case .toggle(let n): if let t = byName(n).first { setState([t], up: !t.isUp) }
+        case .profile(let n):
+            let item = NSMenuItem(); item.representedObject = n; activateProfile(item)
+        case .upAll: allUp()
+        case .downAll: allDown()
+        }
     }
 
     func importFiles(_ urls: [URL]) {

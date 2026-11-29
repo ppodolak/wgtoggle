@@ -315,6 +315,15 @@ do {
     try? FileManager.default.removeItem(atPath: d)
 }
 
+print("links (Shortcuts / Siri)")
+let tn = ["dev", "prod"], pn = ["work"]
+check(LinkAction.parse(action: "up", argument: "dev", tunnels: tn, profiles: pn) == .up("dev")
+      && LinkAction.parse(action: "disconnect", argument: "prod", tunnels: tn, profiles: pn) == .down("prod")
+      && LinkAction.parse(action: "profile", argument: "work", tunnels: tn, profiles: pn) == .profile("work")
+      && LinkAction.parse(action: "down-all", argument: "", tunnels: tn, profiles: pn) == .downAll, "wgtoggle:// actions")
+check(LinkAction.parse(action: "up", argument: "nope", tunnels: tn, profiles: pn) == nil
+      && LinkAction.parse(action: "rm", argument: "dev", tunnels: tn, profiles: pn) == nil, "unknown tunnels and actions ignored")
+
 print("restart backoff")
 let now = Date()
 check(restartDelay(previous: [], now: now) == 10, "first restart after 10s")

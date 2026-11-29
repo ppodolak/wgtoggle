@@ -412,8 +412,9 @@ enum CLI {
         let env = ProcessInfo.processInfo.environment
         func tty(_ label: String, secret: Bool) -> String? {
             var buf = [CChar](repeating: 0, count: 1024)
-            guard let r = readpassphrase(label, &buf, buf.count, secret ? 0 : RPP_ECHO_ON) else { return nil }
-            return String(cString: r)
+            // read the answer from the buffer itself: the returned pointer is only valid inside the call
+            let ok = buf.withUnsafeMutableBufferPointer { readpassphrase(label, $0.baseAddress, $0.count, secret ? 0 : RPP_ECHO_ON) != nil }
+            return ok ? String(cString: buf) : nil
         }
         switch prompt {
         case let .login(tunnel, challenge, echo, retry):
