@@ -55,7 +55,7 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 11 ;;
+      version) echo 12 ;;
       dns-repair)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c \#(shellQuote(SplitDNS.repairScript())) ;;
       up|down)
@@ -66,7 +66,7 @@ enum Helper {
         # Routing/DNS/script lines for conflict checks. Never prints keys (WireGuard keys or OpenVPN key blocks).
         if [[ -e "/etc/openvpn/$name.ovpn" ]]; then
           check_ovpn
-          grep -iE '^[[:space:]]*(client|dev|remote|route|route-ipv6|dhcp-option|static-challenge|auth-user-pass|up|down|route-up|route-pre-down|ipchange|tls-verify|auth-user-pass-verify|plugin|script-security|setenv|setenv-safe)([[:space:]]|$)' "$conf" || true
+          grep -iE '^[[:space:]]*(--)?(client|dev|remote|port|proto|verify-x509-name|route|route-ipv6|dhcp-option|static-challenge|auth-user-pass|up|down|route-up|route-pre-down|ipchange|tls-verify|auth-user-pass-verify|plugin|script-security|setenv|setenv-safe|iproute|dns-updown|tls-crypt-v2-verify|engine|providers|pkcs11-providers)([[:space:]]|$)' "$conf" || true
         else
           check_conf
           grep -iE '^[[:space:]]*(\[Interface\]|\[Peer\]|Address|AllowedIPs|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*(=|$)' "$conf" || true
@@ -77,8 +77,9 @@ enum Helper {
         u="${SUDO_USER:-}"
         [[ "$u" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "unknown user" >&2; exit 2; }
         [[ -x "$H/openvpn" ]] || { echo "openvpn isn't part of the helper: update the helper after brew install openvpn" >&2; exit 2; }
-        dns="$H/ovpn-dns.sh"
-        if grep -qiE '^[[:space:]]*(up|down)[[:space:]]' "$conf"; then dns=""; fi
+        # OpenVPN option policy, enforced here on the root-owned file (0 ok, 3 ok with its own up/down, else refused)
+        rc=0; "$H/wgtoggle-root" ovpncheck "$conf" || rc=$?
+        case "$rc" in 0) dns="$H/ovpn-dns.sh" ;; 3) dns="" ;; *) exit 2 ;; esac
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash "$H/ovpn-launch" "$name" "$u" "$conf" "$H/openvpn" "$dns" ;;
       hop-route)
         # Multi-hop: host route for a VPN server through another tunnel's interface (no IFACE = remove).
@@ -93,13 +94,17 @@ enum Helper {
         shift
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash "$H/killswitch.sh" "$@" ;;
       ovpn-down)
-        [[ "$name" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || { echo "invalid tunnel name" >&2; exit 2; }
-        pid="\#(OpenVPN.runDir)/$name.pid"
-        if [[ -f "$pid" ]]; then kill "$(cat "$pid")" 2>/dev/null || true; fi ;;
+        # SIGTERM to this tunnel's openvpn, only if the PID really is that daemon; the app waits for it to exit.
+        exec /bin/bash "$H/ovpn-stop" "$name" TERM ;;
+      ovpn-kill)
+        # Last resort: SIGKILL, then repair split DNS (a killed daemon can't run its down script).
+        /bin/bash "$H/ovpn-stop" "$name" KILL || exit 1
+        sleep 0.5
+        exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c \#(shellQuote(SplitDNS.repairScript())) ;;
       status)
         # name iface latest-handshake rx tx, peer lines, end N (no keys are printed)
         exec "$H/wgtoggle-root" wgcore status ;;   # completeness marker: number of tunnel lines above
-      *) echo "usage: wgtoggle-helper up|down|meta|ovpn-up|ovpn-down NAME | status | dns-repair | version" >&2; exit 2 ;;
+      *) echo "usage: wgtoggle-helper up|down|meta|ovpn-up|ovpn-down|ovpn-kill NAME | status | dns-repair | version" >&2; exit 2 ;;
     esac
     """#
 
@@ -220,13 +225,16 @@ enum Helper {
         cat > "$NEW/ovpn-launch" <<'OVPNLAUNCH'
         \#(OpenVPN.launchScript)
         OVPNLAUNCH
+        cat > "$NEW/ovpn-stop" <<'OVPNSTOP'
+        \#(OpenVPN.stopScript)
+        OVPNSTOP
         cat > "$NEW/ovpn-dns.sh" <<'OVPNDNS'
         \#(OpenVPN.dnsScript())
         OVPNDNS
         cat > "$NEW/killswitch.sh" <<'KILLSWITCH'
         \#(KillSwitch.script)
         KILLSWITCH
-        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wgtoggle-root "$NEW"/wireguard-go "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-dns.sh "$NEW"/killswitch.sh
+        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wgtoggle-root "$NEW"/wireguard-go "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-stop "$NEW"/ovpn-dns.sh "$NEW"/killswitch.sh
         if [[ -f "$NEW/openvpn" ]]; then chmod 755 "$NEW/openvpn"; fi
         mkdir -p /Library/PrivilegedHelperTools
         touchpath "$H"; rm -rf "$H"; mv "$NEW" "$H"
@@ -296,7 +304,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 11
+    static let currentVersion = 12
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false

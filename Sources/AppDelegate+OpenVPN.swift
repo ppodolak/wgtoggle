@@ -3,6 +3,12 @@ import AppKit
 /// Login dialogs for OpenVPN: username/password (+ OTP for static challenges), private-key passphrase,
 /// and server-driven challenges. Shown on the main thread while the connect runs in the background.
 extension AppDelegate {
+    /// Stops an OpenVPN login that's waiting on the server (the connect gives up within a second).
+    @objc func cancelOVPNLogin(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        OVPNSession.existing(path)?.cancel()
+    }
+
     func ovpnAsker() -> OVPNAsker {
         { prompt in
             var answer: OVPNAnswer?
@@ -31,7 +37,7 @@ extension AppDelegate {
         case let .login(tunnel, challenge, echo, retry):
             a.messageText = retry ? "\(tunnel): login failed, try again" : "Log in to \(tunnel)"
             a.informativeText = challenge.map { "\($0)" } ?? "OpenVPN username and password."
-            let stored = Credentials.load(tunnel)
+            let stored = (Credentials.known.get()?[tunnel]).flatMap(Credentials.load)
             user = field("Username", secure: false, value: stored?.username ?? "")
             pass = field("Password", secure: true, value: retry ? "" : (stored?.password ?? ""))
             if let challenge { otp = field(challenge.isEmpty ? "One-time code" : challenge, secure: !echo) }

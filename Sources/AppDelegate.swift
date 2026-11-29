@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         Log.info("WGToggle \(v) started; tunnels: \(listTunnels().map(\.name).joined(separator: ", "))")
         Helper.uiMode = true
+        OVPNSession.reauthAsker.set(ovpnAsker())   // a server asking a running tunnel to log in again
         Notify.setup()
         installMainMenu()
         Dock.apply()

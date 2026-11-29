@@ -7,7 +7,7 @@ import Foundation
 // (app: password dialog; CLI: sudo); `ask` answers OpenVPN logins.
 
 enum TunnelOps {
-    static func up(_ t: Tunnel, asRoot: (String) throws -> String, ask: OVPNAsker) throws -> String {
+    static func up(_ t: Tunnel, asRoot: (String) throws -> String, ask: @escaping OVPNAsker) throws -> String {
         if t.isOpenVPN { return try OpenVPN.start(t, asRoot: asRoot, ask: ask) }
         if Helper.isInstalled && t.path.hasPrefix(Helper.configDir + "/") { return try Helper.run(["up", t.name]) }
         let c = try KeyVault.connectPath(t)
@@ -16,14 +16,21 @@ enum TunnelOps {
     }
 
     static func down(_ t: Tunnel, asRoot: (String) throws -> String) throws -> String {
-        if t.isOpenVPN { return OpenVPN.stop(t, asRoot: asRoot) }
+        if t.isOpenVPN {
+            switch OpenVPN.stop(t, asRoot: asRoot) {
+            case .stopped: return "\(t.name) stopped\n"
+            case .alreadyStopped: return "\(t.name) wasn't running\n"
+            case .timedOut: throw wgErr("\(t.name): openvpn is still running after SIGKILL")
+            case .failed(let why): throw wgErr("\(t.name): couldn't stop openvpn: \(why)")
+            }
+        }
         if Helper.isInstalled && t.path.hasPrefix(Helper.configDir + "/") { return try Helper.run(["down", t.name]) }
         return try asRoot(wgCore("down", name: t.name))
     }
 
     /// Brings tunnels up; a tunnel set to hop through another one gets that one first, then host routes to
     /// its own servers through it. Stops at the first failure.
-    static func upAll(_ tunnels: [Tunnel], asRoot: (String) throws -> String, ask: OVPNAsker) throws -> String {
+    static func upAll(_ tunnels: [Tunnel], asRoot: (String) throws -> String, ask: @escaping OVPNAsker) throws -> String {
         let all = listTunnels()
         var order: [Tunnel] = [], visiting = Set<String>()
         func visit(_ t: Tunnel) throws {

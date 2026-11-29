@@ -53,6 +53,7 @@ final class FakeManagement: @unchecked Sendable {
 }
 
 func runOpenVPNTests() {
+    signal(SIGPIPE, SIG_IGN)   // the fake server may write after a client hung up
     print("openvpn: config parsing")
     let conf = """
     client
@@ -105,7 +106,8 @@ func runOpenVPNTests() {
         let name = "wgtest\(Int.random(in: 1000...9999))"
         let result = OpenVPN.connect(name, ask: answers, timeout: 10, socket: srv.path)
         Thread.sleep(forTimeInterval: 0.2)
-        Credentials.forget(name); Credentials.forget(name + "-key")
+        Credentials.forget("tunnel-" + name); Credentials.forget("tunnel-\(name)-key")
+        OVPNSession.existing(srv.path)?.close()
         return (result, srv.received)
     }
     var (res, got) = run(["<hold release", ">PASSWORD:Need 'Auth' username/password", "<password", connected]) { _ in OVPNAnswer(username: "alice", password: "pw\"1") }
@@ -125,12 +127,45 @@ func runOpenVPNTests() {
     (res, got) = run(["<hold release", ">PASSWORD:Need 'Auth' username/password"]) { _ in nil }
     check(res == .cancelled && got.contains("signal SIGTERM"), "cancelled login stops the daemon")
 
+    print("openvpn: timeouts, cancel, re-authentication")
+    do {   // time in a login dialog doesn't count against the network timeout
+        let srv = FakeManagement(script: ["<hold release", ">PASSWORD:Need 'Auth' username/password", "<password", connected])
+        let r = OpenVPN.connect("wgslow", ask: { _ in Thread.sleep(forTimeInterval: 2); return OVPNAnswer(username: "a", password: "b") }, timeout: 1.5, socket: srv.path)
+        check(r == .connected, "a slow user doesn't trip the network timeout (\(r))")
+        OVPNSession.existing(srv.path)?.close()
+    }
+    do {
+        let srv = FakeManagement(script: ["<hold release"])
+        let box = LockedBox<OVPNResult>()
+        let th = Thread { box.set(OpenVPN.connect("wgcancel", ask: { _ in nil }, timeout: 30, socket: srv.path)) }
+        th.start()
+        Thread.sleep(forTimeInterval: 0.5)
+        OVPNSession.existing(srv.path)?.cancel()
+        var waited = 0.0
+        while box.get() == nil && waited < 5 { Thread.sleep(forTimeInterval: 0.1); waited += 0.1 }
+        Thread.sleep(forTimeInterval: 0.2)
+        check(box.get() == .cancelled && waited < 3 && srv.received.contains("signal SIGTERM"), "cancel stops a connect within a second")
+    }
+    do {   // a running tunnel asked to log in again is answered on the shared session during a status query
+        let srv = FakeManagement(script: ["<hold release", connected, "<state off", "<state", ">PASSWORD:Need 'Auth' username/password",
+                                          "1700000000,CONNECTED,SUCCESS,10.77.0.2,,", "END", "<load-stats",
+                                          "SUCCESS: nclients=0,bytesin=5,bytesout=7"])
+        check(OpenVPN.connect("wgreauth", ask: { _ in nil }, timeout: 5, socket: srv.path) == .connected, "connect before re-authentication")
+        OVPNSession.reauthAsker.set { _ in OVPNAnswer(username: "bob", password: "again") }
+        let q = OpenVPN.query("wgreauth", socket: srv.path)
+        Thread.sleep(forTimeInterval: 0.3)
+        check(q?.state == "CONNECTED" && q?.rx == 5 && q?.tx == 7, "status over the kept session")
+        check(srv.received.contains("password \"Auth\" \"again\"") && srv.received.filter { $0 == "hold release" }.count == 1, "server re-authentication answered; one connection for login and status")
+        OVPNSession.existing(srv.path)?.close()
+        OVPNSession.reauthAsker.set { _ in nil }
+    }
+
     print("openvpn: pushed DNS script")
     let base = NSTemporaryDirectory() + "ovpndns-\(UUID().uuidString.prefix(6))"
     let R = base + "/resolver", M = base + "/markers", W = base + "/wg", O = base + "/ovpn"
     for d in [R, M, W, O] { try! FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true) }
     let scriptPath = base + "/dns.sh"
-    try! OpenVPN.dnsScript(resolverDir: R, markerDir: M, wgRunDir: W, ovpnRunDir: O).write(toFile: scriptPath, atomically: true, encoding: .utf8)
+    try! OpenVPN.dnsScript(resolverDir: R, markerDir: M, wgRunDir: W, ovpnRunDir: O, lock: base + "/lock").write(toFile: scriptPath, atomically: true, encoding: .utf8)
     func dns(_ type: String, env extra: [String: String] = [:]) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/bash"); p.arguments = [scriptPath]
         p.environment = ["script_type": type, "dev": "utun20", "WGT_NAME": "office", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"].merging(extra) { $1 }
@@ -151,6 +186,58 @@ func runOpenVPNTests() {
     check(((try? FileManager.default.contentsOfDirectory(atPath: M)) ?? []).filter { $0.contains(".if.") }.isEmpty, "DNS without a pushed domain changes nothing")
     try? FileManager.default.removeItem(atPath: base)
 
+    print("openvpn: config syntax and policy")
+    check(OpenVPN.tokenize(#"remote "a b" 'c\\d' e\ f "g\"h" i#j # tail"#) == ["remote", "a b", #"c\\d"#, "e f", "g\"h", "i#j"], "tokenizer: quotes, escapes, comments (\(OpenVPN.tokenize(#"remote "a b" 'c\\d' e\ f "g\"h" i#j # tail"#)))")
+    check(OpenVPN.tokenize("ca /Users/zoë/Zertifikate/ça.crt") == ["ca", "/Users/zoë/Zertifikate/ça.crt"] && OpenVPN.tokenize("  ; comment").isEmpty, "tokenizer: Unicode paths, ; comments")
+    let tricky = """
+    client
+    --remote vpn.example.com 1194
+    <connection>
+    remote backup.example.com 443 tcp
+    UP /tmp/evil.sh
+    </connection>
+    <ca>
+    status /etc/sudoers
+    </ca>
+    'status' "/tmp/x"
+    """
+    let pol = OpenVPN.policy(tricky)
+    check(OpenVPN.directives(tricky).map { $0[0] } == ["client", "remote", "remote", "up", "status"], "directives: -- prefix, <connection> read, key blocks skipped, quoted names")
+    check(pol.scripts == ["up /tmp/evil.sh"] && pol.ownUpDown && pol.refused.count == 1 && pol.refused[0].hasPrefix("status"), "policy: scripts inside <connection> need approval; quoted status refused (\(pol))")
+    for bad in ["management 127.0.0.1 7505", "management-client-auth", "config /tmp/other.ovpn", "log /etc/x", "writepid /etc/x",
+                "auth-user-pass /var/root/secret", "askpass /etc/master.passwd", "ca /etc/ssl/cert.pem", "cd /", "tmp-dir /etc", "dev-node /dev/disk0"] {
+        check(!OpenVPN.policy("client\nremote x 1\n\(bad)\n").refused.isEmpty, "refused: \(bad)")
+    }
+    let fine = OpenVPN.policy("client\ndev tun\nremote x 1\nauth-user-pass\nca [inline]\ndh none\n<ca>\n-----BEGIN\n</ca>\n")
+    check(fine.refused.isEmpty && fine.scripts.isEmpty && !fine.ownUpDown, "an ordinary inline config passes")
+    for k in ["plugin /x.so", "engine dynamic", "providers legacy", "iproute /bin/sh"] {
+        check(OpenVPN.policy("client\nremote x 1\n\(k)\n").scripts.count == 1, "needs approval: \(k)")
+    }
+    let cf = NSTemporaryDirectory() + "ovpncheck-\(UUID().uuidString.prefix(6)).ovpn"
+    try! "client\nremote x 1\nstatus /tmp/s\n".write(toFile: cf, atomically: true, encoding: .utf8)
+    check(OpenVPN.checkMain([cf]) == 2, "ovpncheck refuses")
+    try! "client\nremote x 1\nup /x\n".write(toFile: cf, atomically: true, encoding: .utf8)
+    check(OpenVPN.checkMain([cf]) == 3, "ovpncheck: allowed, own up/down")
+    try? FileManager.default.removeItem(atPath: cf)
+    check(Credentials.account(forConfig: "client\nremote A.example 1194\nproto udp\n") == Credentials.account(forConfig: "proto udp\n# renamed\nremote a.example 1194\nclient\n")
+          && Credentials.account(forConfig: "remote a.example 1194\n") != Credentials.account(forConfig: "remote b.example 1194\n"),
+          "logins keyed by server identity, not by name or layout")
+
+    print("openvpn: process identity")
+    let fakeRun = NSTemporaryDirectory() + "ovpnpid-\(UUID().uuidString.prefix(6))"
+    try! FileManager.default.createDirectory(atPath: fakeRun, withIntermediateDirectories: true)
+    let sleeper = Process(); sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep"); sleeper.arguments = ["30"]
+    try! sleeper.run()
+    let pidFile = fakeRun + "/x.pid"
+    try! "\(sleeper.processIdentifier)\n".write(toFile: pidFile, atomically: true, encoding: .utf8)
+    let probe = Process(); probe.executableURL = URL(fileURLWithPath: "/bin/bash")
+    probe.arguments = ["-c", OpenVPN.pidCheck + "\novpn_pid \"$1\"", "probe", pidFile]
+    probe.standardOutput = FileHandle.nullDevice; try! probe.run(); probe.waitUntilExit()
+    check(probe.terminationStatus != 0, "root scripts won't signal a live process that isn't this tunnel's openvpn")
+    sleeper.terminate()
+    try? FileManager.default.removeItem(atPath: fakeRun)
+    check(!OpenVPN.isRunning("wgnope\(Int.random(in: 100...999))"), "no pid file: not running")
+
     print("openvpn: launch scripts")
     func syntaxOK(_ text: String) -> Bool {
         let f = NSTemporaryDirectory() + "ovpnsyn-\(UUID().uuidString.prefix(6)).sh"
@@ -159,9 +246,13 @@ func runOpenVPNTests() {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/bash"); p.arguments = ["-n", f]
         try! p.run(); p.waitUntilExit(); return p.terminationStatus == 0
     }
-    check(syntaxOK(OpenVPN.launchScript) && syntaxOK(OpenVPN.dnsScript())
+    check(syntaxOK(OpenVPN.launchScript) && syntaxOK(OpenVPN.dnsScript()) && syntaxOK(OpenVPN.stopScript) && syntaxOK(OpenVPN.stopCommand(name: "x", signal: "KILL"))
           && syntaxOK(OpenVPN.launchCommand(name: "office", config: "/x y/o.ovpn", user: "me", openvpn: "/opt/homebrew/sbin/openvpn", ownScripts: false)), "launch and DNS scripts parse")
     let lp = Process(); lp.executableURL = URL(fileURLWithPath: "/bin/bash"); lp.arguments = ["-c", OpenVPN.launchScript, "launch", "../x", "me", "/c", "/bin/echo", ""]
     lp.standardError = FileHandle.nullDevice; try! lp.run(); lp.waitUntilExit()
     check(lp.terminationStatus == 2, "launch script rejects bad tunnel names")
+    check(OpenVPN.launchScript.contains("umask 077") && OpenVPN.launchScript.contains("chmod 600 \"$LOG\""), "daemon log is private")
+    let sp = Process(); sp.executableURL = URL(fileURLWithPath: "/bin/bash"); sp.arguments = ["-c", OpenVPN.stopScript, "stop", "x", "HUP"]
+    sp.standardError = FileHandle.nullDevice; try! sp.run(); sp.waitUntilExit()
+    check(sp.terminationStatus == 2, "stop script only sends TERM or KILL")
 }

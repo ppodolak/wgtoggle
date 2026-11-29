@@ -25,54 +25,129 @@ enum OpenVPN {
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    // MARK: Config inspection
+    // MARK: Config syntax (OpenVPN's own rules)
 
-    /// Directive lines of a config (comments, blank lines and inline <blocks> skipped).
+    /// Directive lines, tokenized the way OpenVPN does (`--` prefixes allowed, names lowercased). Inline file
+    /// blocks (`<ca>`…`</ca>`) are skipped; `<connection>` blocks hold directives and are read.
     static func directives(_ conf: String) -> [[String]] {
         var out: [[String]] = []
         var inBlock: String?
         for raw in conf.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if let b = inBlock { if line.lowercased() == "</\(b)>" { inBlock = nil }; continue }
-            if line.hasPrefix("<"), line.hasSuffix(">"), !line.hasPrefix("</") { inBlock = String(line.dropFirst().dropLast()).lowercased(); continue }
-            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
-            out.append(tokenize(line))
+            if line.hasPrefix("<"), line.hasSuffix(">") {
+                let tag = line.dropFirst().dropLast().lowercased()
+                if !tag.hasPrefix("/") && tag != "connection" { inBlock = tag }
+                continue
+            }
+            var t = tokenize(line)
+            guard !t.isEmpty else { continue }
+            if t[0].hasPrefix("--") { t[0].removeFirst(2) }
+            t[0] = t[0].lowercased()
+            out.append(t)
         }
         return out
     }
 
-    /// Splits a directive line, honouring "quotes".
+    /// OpenVPN's parse_line: whitespace separates; "double" and 'single' quotes group; backslash escapes the
+    /// next character except inside single quotes; `#`/`;` at the start of a token begins a comment.
     static func tokenize(_ line: String) -> [String] {
-        var tokens: [String] = [], cur = "", quoted = false, has = false
+        enum S { case between, plain, double, single }
+        var tokens: [String] = [], cur = "", s = S.between, escaped = false
         for ch in line {
-            if ch == "\"" { quoted.toggle(); has = true; continue }
-            if ch.isWhitespace && !quoted { if has { tokens.append(cur); cur = ""; has = false }; continue }
-            cur.append(ch); has = true
+            if escaped { cur.append(ch); escaped = false; if s == .between { s = .plain }; continue }
+            if ch == "\\" && s != .single { escaped = true; continue }
+            switch s {
+            case .between:
+                if ch.isWhitespace { continue }
+                if ch == "#" || ch == ";" { return tokens }
+                if ch == "\"" { s = .double } else if ch == "'" { s = .single } else { cur.append(ch); s = .plain }
+            case .plain:
+                if ch.isWhitespace { tokens.append(cur); cur = ""; s = .between } else { cur.append(ch) }
+            case .double:
+                if ch == "\"" { tokens.append(cur); cur = ""; s = .between } else { cur.append(ch) }
+            case .single:
+                if ch == "'" { tokens.append(cur); cur = ""; s = .between } else { cur.append(ch) }
+            }
         }
-        if has { tokens.append(cur) }
+        if s != .between { tokens.append(cur) }
         return tokens
     }
 
     /// Looks like an OpenVPN client config (and not a WireGuard one).
     static func isConfig(_ conf: String) -> Bool {
         guard !conf.contains("[Interface]") else { return false }
-        let keys = Set(directives(conf).compactMap { $0.first?.lowercased() })
+        let keys = Set(directives(conf).map { $0[0] })
         return keys.contains("remote") || (keys.contains("client") && keys.contains("dev"))
     }
 
-    /// Directives that make OpenVPN run programs as root: shown and approved like WireGuard hooks.
+    // MARK: Security policy (enforced by the app, the CLI and, for root-owned configs, the helper)
+
+    /// Directives that make OpenVPN run programs or load code as root: shown and approved like WireGuard hooks.
     static let scriptDirectives: Set<String> = ["up", "down", "route-up", "route-pre-down", "ipchange", "tls-verify",
                                                 "auth-user-pass-verify", "client-connect", "client-disconnect",
-                                                "learn-address", "plugin", "script-security", "setenv", "setenv-safe"]
+                                                "learn-address", "plugin", "script-security", "setenv", "setenv-safe",
+                                                "iproute", "dns-updown", "tls-crypt-v2-verify", "engine", "providers", "pkcs11-providers"]
 
-    static func scriptLines(_ conf: String) -> [String] {
-        directives(conf).filter { scriptDirectives.contains($0.first?.lowercased() ?? "") }.map { $0.joined(separator: " ") }
+    /// Directives a config may not use at all: they write or read files as root, include other files, or take
+    /// over the daemon settings (management interface, log, pid file) WGToggle depends on.
+    static let refusedDirectives: [String: String] = [
+        "config": "includes another file", "cd": "changes the working directory", "chroot": "changes the root directory",
+        "daemon": "WGToggle starts the daemon itself", "log": "writes a file as root", "log-append": "writes a file as root",
+        "writepid": "writes a file as root", "status": "writes a file as root", "tmp-dir": "changes where root writes files",
+        "replay-persist": "writes a file as root", "ifconfig-pool-persist": "writes a file as root",
+        "tls-export-cert": "writes files as root", "dev-node": "opens a device chosen by the config",
+        "client-config-dir": "server option", "mode": "server option", "server": "server option",
+    ]
+
+    struct Policy: Equatable {
+        var refused: [String] = []   // reasons the config can't be used
+        var scripts: [String] = []   // lines that need approval
+        var ownUpDown = false        // brings its own up/down (WGToggle's DNS script is then left out)
     }
+
+    static func policy(_ conf: String) -> Policy {
+        var p = Policy()
+        for d in directives(conf) {
+            let k = d[0]
+            if k.hasPrefix("management") { p.refused.append("\(k): WGToggle owns the management interface") }
+            else if let why = refusedDirectives[k] { p.refused.append("\(k): \(why)") }
+            else if (k == "auth-user-pass" || k == "askpass") && d.count > 1 {
+                p.refused.append("\(k) \(d[1]): reads a password file as root (logins come from the Keychain or a prompt)")
+            } else if fileDirectives.contains(k), d.count > 1, d[1] != "[inline]", !(k == "dh" && d[1] == "none") {
+                p.refused.append("\(k) \(d[1]): file outside the config (import it again to inline it)")
+            }
+            if scriptDirectives.contains(k) { p.scripts.append(d.joined(separator: " ")) }
+            if k == "up" || k == "down" { p.ownUpDown = true }
+        }
+        return p
+    }
+
+    static func scriptLines(_ conf: String) -> [String] { policy(conf).scripts }
+    static func hasOwnUpDown(_ conf: String) -> Bool { policy(conf).ownUpDown }
+
+    static func refusal(_ name: String, _ p: Policy) -> NSError {
+        NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey:
+            "\(name) uses OpenVPN options WGToggle doesn't allow:\n" + p.refused.map { "• \($0)" }.joined(separator: "\n")])
+    }
+
+    /// `WGToggle ovpncheck CONFIG` (the helper runs its root-owned copy): 0 = allowed, 3 = allowed and brings its
+    /// own up/down scripts, 2 = refused (reasons on stderr).
+    static func checkMain(_ args: [String]) -> Int32 {
+        guard let path = args.first, let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            fputs("ovpncheck: can't read the config\n", stderr); return 2
+        }
+        let p = policy(text)
+        for r in p.refused { fputs("refused: \(r)\n", stderr) }
+        return p.refused.isEmpty ? (p.ownUpDown ? 3 : 0) : 2
+    }
+
+    // MARK: Config contents
 
     /// Networks the config routes on its own (`route` / `route-ipv6`); servers usually push more.
     static func routes(_ conf: String) -> [String] {
         directives(conf).compactMap { d in
-            guard let k = d.first?.lowercased() else { return nil }
+            let k = d[0]
             if k == "route-ipv6", d.count > 1 { return d[1] }
             guard k == "route", d.count > 1 else { return nil }
             if d.count > 2, let bits = maskBits(d[2]) { return "\(d[1])/\(bits)" }
@@ -90,11 +165,11 @@ enum OpenVPN {
 
     /// `static-challenge "text" 1` → ("text", echo)
     static func staticChallenge(_ conf: String) -> (text: String, echo: Bool)? {
-        guard let d = directives(conf).first(where: { $0.first?.lowercased() == "static-challenge" }), d.count > 1 else { return nil }
+        guard let d = directives(conf).first(where: { $0[0] == "static-challenge" }), d.count > 1 else { return nil }
         return (d[1], d.count > 2 && d[2] == "1")
     }
 
-    static func needsLogin(_ conf: String) -> Bool { directives(conf).contains { $0.first?.lowercased() == "auth-user-pass" } }
+    static func needsLogin(_ conf: String) -> Bool { directives(conf).contains { $0[0] == "auth-user-pass" } }
 
     /// Directives that point at other files. On import those files are inlined, so the config is self-contained
     /// once it's copied into WGToggle's folder. auth-user-pass files are dropped: logins come from the Keychain or a prompt.
@@ -106,12 +181,17 @@ enum OpenVPN {
         var inBlock = false
         for raw in conf.components(separatedBy: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("<") && !line.hasPrefix("</") && line.hasSuffix(">") { inBlock = true }
-            if line.hasPrefix("</") { inBlock = false }
-            let t = tokenize(line)
-            guard !inBlock, let key = t.first?.lowercased() else { out.append(raw); continue }
+            if line.hasPrefix("<") && line.hasSuffix(">") {
+                let tag = line.dropFirst().dropLast().lowercased()
+                inBlock = !tag.hasPrefix("/") && tag != "connection"
+                out.append(raw); continue
+            }
+            var t = tokenize(line)
+            guard !inBlock, !t.isEmpty else { out.append(raw); continue }
+            if t[0].hasPrefix("--") { t[0].removeFirst(2) }
+            let key = t[0].lowercased()
             if key == "auth-user-pass", t.count > 1 { out.append("auth-user-pass"); continue }
-            guard fileDirectives.contains(key), t.count > 1, t[1] != "[inline]" else { out.append(raw); continue }
+            guard fileDirectives.contains(key), t.count > 1, t[1] != "[inline]", !(key == "dh" && t[1] == "none") else { out.append(raw); continue }
             let path = t[1].hasPrefix("/") ? t[1] : "\(baseDir)/\(t[1])"
             guard let data = FileManager.default.contents(atPath: path) else { missing.append(t[1]); out.append(raw); continue }
             if key == "pkcs12" {
@@ -127,67 +207,126 @@ enum OpenVPN {
 
     // MARK: Runtime state
 
-    /// Running = its pid file names a live process (root's process: kill(0) says EPERM, which still means alive).
-    static func isRunning(_ name: String) -> Bool {
-        guard let s = try? String(contentsOfFile: pidPath(name), encoding: .utf8),
-              let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return false }
-        return kill(pid, 0) == 0 || errno == EPERM
+    /// PID of the openvpn daemon WGToggle started for this tunnel, or nil. A PID file alone isn't proof: macOS
+    /// reuses PIDs, so the process must be called openvpn and must have started before the PID file was written.
+    static func daemonPID(_ name: String) -> pid_t? {
+        let path = pidPath(name)
+        guard let s = try? String(contentsOfFile: path, encoding: .utf8),
+              let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1,
+              let written = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date else { return nil }
+        var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0, Int32(info.kp_proc.p_stat) != SZOMB else { return nil }
+        let comm = withUnsafeBytes(of: info.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let tv = info.kp_proc.p_un.__p_starttime
+        let started = Date(timeIntervalSince1970: TimeInterval(tv.tv_sec) + TimeInterval(tv.tv_usec) / 1_000_000)
+        guard comm == "openvpn", started <= written.addingTimeInterval(2) else { return nil }
+        return pid
     }
 
-    struct Status { var state: String; var localIP: String?; var rx: UInt64 = 0; var tx: UInt64 = 0; var since: Date? }
+    static func isRunning(_ name: String) -> Bool { daemonPID(name) != nil }
 
-    /// Current state and counters from the management socket (blocking, short timeout; call off the main thread).
-    static func query(_ name: String, timeout: TimeInterval = 3) -> Status? {
-        guard let m = ManagementClient(path: socketPath(name), timeout: timeout) else { return nil }
-        defer { m.close() }
-        guard let stateLines = m.command("state"), let last = stateLines.last(where: { $0.first?.isNumber == true }) else { return nil }
-        let f = last.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-        var st = Status(state: f.count > 1 ? f[1] : "UNKNOWN", localIP: f.count > 3 && !f[3].isEmpty ? f[3] : nil)
-        if let t = TimeInterval(f[0]) { st.since = Date(timeIntervalSince1970: t) }
-        if let stats = m.command("load-stats", multiline: false)?.first {
-            for kv in stats.replacingOccurrences(of: "SUCCESS: ", with: "").split(separator: ",") {
-                let p = kv.split(separator: "=")
-                if p.count == 2, p[0] == "bytesin" { st.rx = UInt64(p[1]) ?? 0 }
-                if p.count == 2, p[0] == "bytesout" { st.tx = UInt64(p[1]) ?? 0 }
-            }
-        }
-        return st
-    }
-
-    /// Asks the daemon to exit (no root needed: the socket belongs to the user). true if it went away.
-    static func stop(_ name: String, timeout: TimeInterval = 10) -> Bool {
-        if let m = ManagementClient(path: socketPath(name), timeout: 3) { _ = m.command("signal SIGTERM", multiline: false); m.close() }
+    static func waitGone(_ name: String, _ timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while isRunning(name) && Date() < deadline { Thread.sleep(forTimeInterval: 0.2) }
         return !isRunning(name)
     }
 
+    struct Status { var state: String; var localIP: String?; var rx: UInt64 = 0; var tx: UInt64 = 0; var since: Date? }
+
+    /// Current state and counters over the tunnel's shared management session (blocking, short timeout; call off
+    /// the main thread). nil while a login is in progress on it. Also answers a server's re-authentication request
+    /// when the app has set `OVPNSession.reauthAsker`.
+    static func query(_ name: String, timeout: TimeInterval = 3, socket: String? = nil) -> Status? {
+        let path = socket ?? socketPath(name)
+        guard FileManager.default.fileExists(atPath: path), let s = OVPNSession.open(name, path: path, wait: 0) else { return nil }
+        let result: Status?? = s.with(wait: false) { m, login in
+            func notify(_ line: String) { s.reauth(line, m, &login) }
+            guard let stateLines = m.command("state", onNotify: { notify($0) }),
+                  let last = stateLines.last(where: { $0.first?.isNumber == true }) else { return nil }
+            let f = last.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            var st = Status(state: f.count > 1 ? f[1] : "UNKNOWN", localIP: f.count > 3 && !f[3].isEmpty ? f[3] : nil)
+            if let t = TimeInterval(f[0]) { st.since = Date(timeIntervalSince1970: t) }
+            if let stats = m.command("load-stats", multiline: false, onNotify: { notify($0) })?.first {
+                for kv in stats.replacingOccurrences(of: "SUCCESS: ", with: "").split(separator: ",") {
+                    let p = kv.split(separator: "=")
+                    if p.count == 2, p[0] == "bytesin" { st.rx = UInt64(p[1]) ?? 0 }
+                    if p.count == 2, p[0] == "bytesout" { st.tx = UInt64(p[1]) ?? 0 }
+                }
+            }
+            return st
+        }
+        guard let result else { return nil }   // busy logging in
+        if result == nil { s.close() }        // dead, or another process holds the socket: reconnect next time
+        return result
+    }
+
+    /// Polite stop over the management session (no root). true when the daemon is gone.
+    static func stop(_ name: String, timeout: TimeInterval = 10) -> Bool {
+        guard isRunning(name) else { return true }
+        let path = socketPath(name)
+        OVPNSession.existing(path)?.cancel()   // a login in progress sends SIGTERM itself within a second
+        if let s = OVPNSession.open(name, path: path, wait: 2) { _ = s.with(wait: false) { m, _ in m.send("signal SIGTERM") } }
+        let gone = waitGone(name, timeout)
+        if gone { OVPNSession.existing(path)?.close() }
+        return gone
+    }
+
     // MARK: Launching (as root)
+
+    /// Root shell function: prints the PID in pid file $1 only if that process is the openvpn WGToggle started
+    /// with this very pid file (it's on its command line), so a reused PID is never signalled.
+    static let pidCheck = #"""
+        ovpn_pid() { local p; p=$(cat "$1" 2>/dev/null) || return 1; [[ "$p" =~ ^[0-9]+$ ]] || return 1
+          /bin/ps -p "$p" -o args= 2>/dev/null | /usr/bin/grep -qF -- "--writepid $1" || return 1; echo "$p"; }
+        """#
 
     /// Root script: `launch NAME USER CONFIG OPENVPN DNSSCRIPT` (DNSSCRIPT empty = the config has its own
     /// up/down scripts). Starts the daemon, waits for its management socket and hands the socket to USER.
     /// Shared by the admin path and the passwordless helper (installed root-owned as ovpn-launch).
+    /// Files it creates are private (umask 077); the daemon log keeps this run and the previous one only.
     static let launchScript = #"""
         #!/bin/bash
         set -u
+        umask 077
         NAME="$1"; U="$2"; CONF="$3"; OVPN="$4"; DNS="${5:-}"
         RUN=\#(runDir)
+        \#(pidCheck)
         [[ "$NAME" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ && "$U" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "invalid name or user" >&2; exit 2; }
         mkdir -p "$RUN" && chmod 755 "$RUN"
-        SOCK="$RUN/$NAME.sock"; PID="$RUN/$NAME.pid"
-        if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then echo "$NAME is already running"; exit 1; fi
+        SOCK="$RUN/$NAME.sock"; PID="$RUN/$NAME.pid"; LOG="$RUN/$NAME.log"
+        if ovpn_pid "$PID" > /dev/null; then echo "$NAME is already running"; exit 1; fi
         rm -f "$SOCK" "$PID"
-        args=(--config "$CONF" --daemon "wgtoggle-$NAME" --writepid "$PID" --log "$RUN/$NAME.log"
+        [ -f "$LOG" ] && mv -f "$LOG" "$LOG.1"
+        : > "$LOG" && chmod 600 "$LOG"
+        args=(--config "$CONF" --daemon "wgtoggle-$NAME" --writepid "$PID" --log "$LOG"
               --management "$SOCK" unix --management-client-user "$U"
               --management-hold --management-query-passwords --auth-retry interact
               --setenv WGT_NAME "$NAME" --script-security 2 --persist-key)
         [ -n "$DNS" ] && args+=(--up "$DNS" --down "$DNS" --down-pre)
-        "$OVPN" "${args[@]}" || { tail -20 "$RUN/$NAME.log" 2>/dev/null; exit 1; }
+        "$OVPN" "${args[@]}" || { tail -20 "$LOG" 2>/dev/null; exit 1; }
         for i in $(seq 1 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
-        [ -S "$SOCK" ] || { echo "openvpn didn't open its management socket"; tail -20 "$RUN/$NAME.log"; exit 1; }
+        [ -S "$SOCK" ] || { echo "openvpn didn't open its management socket"; tail -20 "$LOG"; exit 1; }
         chown "$U" "$SOCK" && chmod 600 "$SOCK"
         chmod 644 "$PID"
         """#
+
+    /// Root script: `stop NAME TERM|KILL`. Signals the tunnel's daemon only after checking it's really ours.
+    /// Doesn't wait (the caller does, without holding the root lock the daemon's DNS script needs).
+    static let stopScript = #"""
+        #!/bin/bash
+        set -u
+        NAME="$1"; SIG="${2:-TERM}"
+        RUN=\#(runDir)
+        \#(pidCheck)
+        [[ "$NAME" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ && ( "$SIG" == TERM || "$SIG" == KILL ) ]] || { echo "invalid arguments" >&2; exit 2; }
+        if p=$(ovpn_pid "$RUN/$NAME.pid"); then kill -"$SIG" "$p" || exit 1; echo "sent SIG$SIG to openvpn for $NAME"
+        else echo "$NAME isn't running"; fi
+        """#
+
+    static func stopCommand(name: String, signal: String) -> String {
+        "/bin/bash -c \(shellQuote(stopScript)) stop \(shellQuote(name)) \(signal)"
+    }
 
     /// Root shell for the admin (password) path: writes the DNS script root-owned, then runs launchScript.
     static func launchCommand(name: String, config: String, user: String, openvpn: String, ownScripts: Bool) -> String {
@@ -202,21 +341,22 @@ enum OpenVPN {
             """
     }
 
-    /// The config brings its own up/down scripts: then ours isn't added (openvpn takes one of each).
-    static func hasOwnUpDown(_ conf: String) -> Bool {
-        directives(conf).contains { ["up", "down"].contains($0.first?.lowercased() ?? "") }
-    }
-
     /// Up/down script for pushed DNS: `dhcp-option DOMAIN x` (or DOMAIN-SEARCH / DOMAIN-ROUTE) plus
     /// `dhcp-option DNS ip` become split DNS for those domains, with the same shared-domain markers as the
     /// WireGuard hooks, so several tunnels (of either kind) can share a domain. Without a pushed domain nothing
     /// changes: a global DNS takeover would break the other tunnels.
+    /// openvpn runs it on its own schedule (reconnects too), so it takes the same root lock as every other
+    /// resolver change; if the lock can't be had in 30 s it goes ahead rather than fail the tunnel.
     static func dnsScript(resolverDir R: String = SplitDNS.resolverDir, markerDir M: String = SplitDNS.markerDir,
-                          wgRunDir W: String = "/var/run/wireguard", ovpnRunDir O: String = runDir) -> String {
+                          wgRunDir W: String = "/var/run/wireguard", ovpnRunDir O: String = runDir, lock L: String = rootLock) -> String {
         #"""
         #!/bin/bash
         # WGToggle: pushed DNS for OpenVPN as split DNS (/etc/resolver/<domain>). Called by openvpn as --up/--down.
+        if [ -z "${WGT_LOCKED:-}" ]; then
+          WGT_LOCKED=1 /usr/bin/lockf -k -t 30 \#(L) /bin/bash "$0" "$@" && exit 0
+        fi
         R=\#(R); M=\#(M); W=\#(W); O=\#(O)
+        \#(pidCheck)
         dev="${dev:-$1}"; name="${WGT_NAME:-unknown}"
         [[ "$dev" =~ ^utun[0-9]+$ && "$name" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || exit 0
         servers=""; domains=""
@@ -233,7 +373,7 @@ enum OpenVPN {
         alive() {   # same rule as the WireGuard hooks, plus running OpenVPN daemons
           local m="$1" x i n; x="utun${m##*.if.utun}"; i="${x%%@*}"; n="${x#*@}"
           { [ -S "$W/$i.sock" ] && { [ "$x" = "$i" ] || [ "$(cat "$W/$n.name" 2>/dev/null)" = "$i" ]; }; } && return 0
-          [ "$x" != "$i" ] && [ -f "$O/$n.pid" ] && kill -0 "$(cat "$O/$n.pid")" 2>/dev/null && /sbin/ifconfig "$i" >/dev/null 2>&1
+          [ "$x" != "$i" ] && ovpn_pid "$O/$n.pid" > /dev/null && /sbin/ifconfig "$i" >/dev/null 2>&1
         }
         mkdir -p "$R" "$M"
         if [ "$script_type" = "up" ]; then
@@ -272,6 +412,8 @@ final class ManagementClient: @unchecked Sendable {
         self.timeout = timeout
         fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
+        var on: Int32 = 1   // a daemon that went away must not kill us with SIGPIPE
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8CString)
@@ -286,12 +428,17 @@ final class ManagementClient: @unchecked Sendable {
     func close() { if fd >= 0 { Darwin.close(fd); fd = -1 } }
     deinit { close() }
 
+    /// The daemon closed the connection (or it failed): the session can't be used any more.
+    private(set) var closed = false
+
     func send(_ line: String) -> Bool {
         let data = Array((line + "\n").utf8)
-        return data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, data.count) } == data.count
+        let ok = fd >= 0 && data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, data.count) } == data.count
+        if !ok { closed = true }
+        return ok
     }
 
-    /// Next line, or nil on timeout/EOF.
+    /// Next line, or nil on timeout/EOF (timeout 0 = only what has already arrived).
     func readLine(timeout: TimeInterval? = nil) -> String? {
         let deadline = Date().addingTimeInterval(timeout ?? self.timeout)
         while true {
@@ -300,30 +447,111 @@ final class ManagementClient: @unchecked Sendable {
                 buffer.removeSubrange(buffer.startIndex...nl)
                 return line.hasSuffix("\r") ? String(line.dropLast()) : line
             }
-            let left = deadline.timeIntervalSinceNow
-            guard left > 0 else { return nil }
+            guard fd >= 0, !closed else { return nil }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            guard poll(&pfd, 1, Int32(left * 1000)) == 1 else { return nil }
+            guard poll(&pfd, 1, Int32(max(0, deadline.timeIntervalSinceNow) * 1000)) == 1 else { return nil }
             var chunk = [UInt8](repeating: 0, count: 4096)
             let n = Darwin.read(fd, &chunk, chunk.count)
-            guard n > 0 else { return nil }
+            guard n > 0 else { closed = true; return nil }
             buffer.append(contentsOf: chunk[0..<n])
         }
     }
 
     /// Sends a command and collects its reply: up to "END" (multiline) or the first SUCCESS/ERROR line.
-    /// Real-time notifications (">…") arriving meanwhile are skipped.
-    func command(_ cmd: String, multiline: Bool = true) -> [String]? {
+    /// Real-time notifications (">…") arriving meanwhile go to `onNotify`.
+    func command(_ cmd: String, multiline: Bool = true, onNotify: (String) -> Void = { _ in }) -> [String]? {
+        while let l = readLine(timeout: 0) { if l.hasPrefix(">") { onNotify(l) } }   // whatever arrived since last time
         guard send(cmd) else { return nil }
         var lines: [String] = []
         while let l = readLine() {
-            if l.hasPrefix(">") { continue }
+            if l.hasPrefix(">") { onNotify(l); continue }
             if l.hasPrefix("ERROR:") { return nil }
             if !multiline { return [l] }
             if l == "END" { return lines }
             lines.append(l)
         }
         return nil
+    }
+}
+
+/// One management connection per tunnel, shared by login, status queries and stop: OpenVPN serves one client at
+/// a time, so separate connections would queue behind each other. It stays open after connecting, which also
+/// lets a server's later re-authentication request be answered.
+final class OVPNSession: @unchecked Sendable {
+    private static let registry = NSLock()
+    nonisolated(unsafe) private static var all: [String: OVPNSession] = [:]   // by socket path; guarded by registry
+    /// Answers logins when a server re-authenticates a running tunnel (the app puts its dialogs here).
+    static let reauthAsker = LockedBox<OVPNAsker>()
+
+    let name: String, path: String
+    private let client: ManagementClient
+    private let lock = NSLock()            // one conversation at a time
+    private var login: OVPNLogin           // guarded by lock
+    private var cancelled = false          // guarded by registry
+    private var loggingIn = false          // guarded by registry
+
+    private init(name: String, path: String, client: ManagementClient) {
+        self.name = name; self.path = path; self.client = client
+        login = OVPNLogin(name: name, account: "")
+    }
+
+    /// The tunnel's session, connecting if needed (retrying for up to `wait` seconds).
+    static func open(_ name: String, path: String, wait: TimeInterval) -> OVPNSession? {
+        if let s = existing(path) { return s }
+        let deadline = Date().addingTimeInterval(wait)
+        var c = ManagementClient(path: path, timeout: 3)
+        while c == nil && Date() < deadline { Thread.sleep(forTimeInterval: 0.2); c = ManagementClient(path: path, timeout: 3) }
+        guard let c else { return nil }
+        registry.lock(); defer { registry.unlock() }
+        if let s = all[path] { c.close(); return s }
+        let s = OVPNSession(name: name, path: path, client: c)
+        all[path] = s
+        return s
+    }
+
+    static func existing(_ path: String) -> OVPNSession? {
+        registry.lock(); defer { registry.unlock() }
+        guard let s = all[path], !s.client.closed else { all[path] = nil; return nil }
+        return s
+    }
+
+    /// Runs `body` with the connection; nil when another thread is using it and `wait` is false.
+    func with<T>(wait: Bool, _ body: (ManagementClient, inout OVPNLogin) -> T) -> T? {
+        if wait { lock.lock() } else if !lock.try() { return nil }
+        defer { lock.unlock() }
+        return body(client, &login)
+    }
+
+    func cancel() { Self.registry.lock(); cancelled = true; Self.registry.unlock() }
+    var isCancelled: Bool { Self.registry.lock(); defer { Self.registry.unlock() }; return cancelled }
+    func resetCancel() { Self.registry.lock(); cancelled = false; Self.registry.unlock() }
+    func setLoggingIn(_ v: Bool) { Self.registry.lock(); loggingIn = v; Self.registry.unlock() }
+
+    /// Sessions with a login in progress right now (the menu offers to cancel them).
+    static func loginsInProgress() -> [OVPNSession] {
+        registry.lock(); defer { registry.unlock() }
+        return all.values.filter(\.loggingIn).sorted { $0.name < $1.name }
+    }
+
+    func close() {
+        Self.registry.lock()
+        if Self.all[path] === self { Self.all[path] = nil }
+        Self.registry.unlock()
+        client.close()
+    }
+
+    /// A login question on an established tunnel (renegotiation, expired auth token, hold after a restart).
+    /// Only answered when someone can ask the user; otherwise it stays pending for a process that can.
+    func reauth(_ line: String, _ m: ManagementClient, _ login: inout OVPNLogin) {
+        guard line.hasPrefix(">PASSWORD:") || line.hasPrefix(">HOLD:"), let ask = Self.reauthAsker.get() else { return }
+        if login.account.isEmpty { login = OVPNLogin(name: name, account: Credentials.account(tunnelNamed: name)) }
+        Log.info("\(name): OpenVPN asks to log in again")
+        switch login.handle(line, m, ask: ask) {
+        case .authFailed?, .cancelled?:
+            Log.warn("\(name): re-authentication failed, stopping the tunnel")
+            _ = m.send("signal SIGTERM")
+        default: break
+        }
     }
 }
 
@@ -373,93 +601,157 @@ extension OpenVPN {
         return (String(rest[rest.index(after: comma)...]), echo)
     }
 
-    /// Releases the start hold and answers login questions until the tunnel is up, fails or `timeout` passes.
+    /// Releases the start hold and answers login questions until the tunnel is up, fails or is cancelled.
+    /// `timeout` covers waiting on the network only: time the user spends in a login dialog doesn't count.
     /// Runs off the main thread; `ask` may block while the user types.
-    static func connect(_ name: String, ask: OVPNAsker, timeout: TimeInterval = 180, socket: String? = nil) -> OVPNResult {
-        let deadline = Date().addingTimeInterval(timeout)
-        var m: ManagementClient?
-        while m == nil && Date() < deadline {
-            m = ManagementClient(path: socket ?? socketPath(name), timeout: 2)
-            if m == nil { Thread.sleep(forTimeInterval: 0.2) }
+    static func connect(_ name: String, ask: @escaping OVPNAsker, timeout: TimeInterval = 60, socket: String? = nil) -> OVPNResult {
+        guard let s = OVPNSession.open(name, path: socket ?? socketPath(name), wait: timeout) else {
+            return .failed("couldn't reach openvpn's management socket")
         }
-        guard let m else { return .failed("couldn't reach openvpn's management socket") }
-        defer { m.close() }
-        _ = m.send("state on")
-        _ = m.send("hold release")
-        var authFailures = 0, keyFailures = 0
-        var pendingCRV1: (echo: Bool, state: String, user: String, text: String)?
-        let giveUp = { (r: OVPNResult) -> OVPNResult in _ = m.send("signal SIGTERM"); return r }
-
-        while Date() < deadline {
-            guard let line = m.readLine(timeout: max(1, deadline.timeIntervalSinceNow)) else { continue }
-            if line.hasPrefix(">HOLD:") { _ = m.send("hold release"); continue }
-            if line.hasPrefix(">STATE:") {
-                let f = line.dropFirst(7).split(separator: ",", omittingEmptySubsequences: false)
-                if f.count > 1 && f[1] == "CONNECTED" { return .connected }
-                if f.count > 1 && f[1] == "EXITING" { return authFailures > 0 ? .authFailed : .failed("openvpn exited") }
-                continue
-            }
-            if line.hasPrefix(">FATAL:") { return .failed(String(line.dropFirst(7))) }
-            guard line.hasPrefix(">PASSWORD:") else { continue }
-
-            if line.contains("Verification Failed: 'Auth'") {
-                if let crv = parseCRV1(line) { pendingCRV1 = crv; continue }   // the server asks for a second factor
-                authFailures += 1
-                Credentials.forget(name)
-                if authFailures >= 3 { return giveUp(.authFailed) }
-                continue
-            }
-            if line.contains("Verification Failed: 'Private Key'") {
-                keyFailures += 1
-                Credentials.forget(name + "-key")
-                if keyFailures >= 3 { return giveUp(.authFailed) }
-                continue
-            }
-            if line.contains("Need 'Private Key' password") {
-                guard let a = Credentials.load(name + "-key").map({ OVPNAnswer(password: $0.password) }) ?? ask(.keyPassphrase(tunnel: name, retry: keyFailures > 0))
-                else { return giveUp(.cancelled) }
-                if a.remember { Credentials.save(name + "-key", username: "", password: a.password) }
-                _ = m.send("password \"Private Key\" \(quote(a.password))")
-                continue
-            }
-            if line.contains("Need 'Auth' username/password") {
-                if let crv = pendingCRV1 {
-                    pendingCRV1 = nil
-                    guard let a = ask(.dynamicChallenge(tunnel: name, text: crv.text, echo: crv.echo)) else { return giveUp(.cancelled) }
-                    _ = m.send("username \"Auth\" \(quote(crv.user))")
-                    _ = m.send("password \"Auth\" \(quote("CRV1::\(crv.state)::\(a.response)"))")
+        let account = Credentials.account(tunnelNamed: name)
+        Credentials.migrateLegacy(name, to: account)
+        s.resetCancel()
+        s.setLoggingIn(true)
+        defer { s.setLoggingIn(false) }
+        let result = s.with(wait: true) { m, login -> OVPNResult in
+            login = OVPNLogin(name: name, account: account)
+            _ = m.send("state on")
+            _ = m.send("hold release")
+            let start = Date()
+            while true {
+                if s.isCancelled { _ = m.send("signal SIGTERM"); return .cancelled }
+                let left = timeout + login.askedFor + start.timeIntervalSinceNow
+                guard left > 0 else { _ = m.send("signal SIGTERM"); return .failed("timed out waiting for the connection") }
+                guard let line = m.readLine(timeout: min(1, left)) else {
+                    if m.closed { return .failed("openvpn closed the management connection") }
                     continue
                 }
-                let sc = parseStaticChallenge(line)
-                let stored = authFailures == 0 ? Credentials.load(name) : nil
-                var a: OVPNAnswer
-                if let stored, sc == nil {
-                    a = OVPNAnswer(username: stored.username, password: stored.password)
-                } else {
-                    guard let asked = ask(.login(tunnel: name, challenge: sc?.text, echo: sc?.echo ?? false, retry: authFailures > 0))
-                    else { return giveUp(.cancelled) }
-                    a = asked
-                    if let stored, a.username.isEmpty, a.password.isEmpty { a.username = stored.username; a.password = stored.password }
-                }
-                if a.remember { Credentials.save(name, username: a.username, password: a.password) }
-                else if stored == nil || authFailures > 0 { Credentials.forget(name) }
-                let password = sc != nil
-                    ? "SCRV1:\(Data(a.password.utf8).base64EncodedString()):\(Data(a.response.utf8).base64EncodedString())"
-                    : a.password
-                _ = m.send("username \"Auth\" \(quote(a.username))")
-                _ = m.send("password \"Auth\" \(quote(password))")
-                continue
+                guard let r = login.handle(line, m, ask: ask) else { continue }
+                if r == .connected { _ = m.send("state off") } else { _ = m.send("signal SIGTERM") }
+                return r
             }
+        } ?? .failed("busy")
+        if result != .connected { s.close() }
+        return result
+    }
+}
+
+/// Answers OpenVPN's login questions: the first connect and later re-authentication of a running tunnel.
+struct OVPNLogin {
+    let name: String, account: String
+    var authFailures = 0, keyFailures = 0
+    var askedFor: TimeInterval = 0   // time spent waiting for the user
+    var pendingCRV1: (echo: Bool, state: String, user: String, text: String)?
+
+    private mutating func asking(_ ask: OVPNAsker, _ p: OVPNPrompt) -> OVPNAnswer? {
+        let t = Date()
+        defer { askedFor -= t.timeIntervalSinceNow }
+        return ask(p)
+    }
+
+    /// One management line; nil = keep going.
+    mutating func handle(_ line: String, _ m: ManagementClient, ask: OVPNAsker) -> OVPNResult? {
+        if line.hasPrefix(">HOLD:") { _ = m.send("hold release"); return nil }
+        if line.hasPrefix(">STATE:") {
+            let f = line.dropFirst(7).split(separator: ",", omittingEmptySubsequences: false)
+            if f.count > 1 && f[1] == "CONNECTED" { authFailures = 0; keyFailures = 0; return .connected }
+            if f.count > 1 && f[1] == "EXITING" { return authFailures > 0 ? .authFailed : .failed("openvpn exited") }
+            return nil
         }
-        return giveUp(.failed("timed out waiting for the connection"))
+        if line.hasPrefix(">FATAL:") { return .failed(String(line.dropFirst(7))) }
+        guard line.hasPrefix(">PASSWORD:") else { return nil }
+        let keyAccount = account + "-key"
+
+        if line.contains("Verification Failed: 'Auth'") {
+            if let crv = OpenVPN.parseCRV1(line) { pendingCRV1 = crv; return nil }   // the server asks for a second factor
+            authFailures += 1
+            Credentials.forget(account)
+            return authFailures >= 3 ? .authFailed : nil
+        }
+        if line.contains("Verification Failed: 'Private Key'") {
+            keyFailures += 1
+            Credentials.forget(keyAccount)
+            return keyFailures >= 3 ? .authFailed : nil
+        }
+        if line.contains("Need 'Private Key' password") {
+            let stored = keyFailures == 0 ? Credentials.load(keyAccount).map { OVPNAnswer(password: $0.password) } : nil
+            guard let a = stored ?? asking(ask, .keyPassphrase(tunnel: name, retry: keyFailures > 0)) else { return .cancelled }
+            if a.remember { Credentials.save(keyAccount, username: "", password: a.password) }
+            _ = m.send("password \"Private Key\" \(OpenVPN.quote(a.password))")
+            return nil
+        }
+        guard line.contains("Need 'Auth' username/password") else { return nil }
+        if let crv = pendingCRV1 {
+            pendingCRV1 = nil
+            guard let a = asking(ask, .dynamicChallenge(tunnel: name, text: crv.text, echo: crv.echo)) else { return .cancelled }
+            _ = m.send("username \"Auth\" \(OpenVPN.quote(crv.user))")
+            _ = m.send("password \"Auth\" \(OpenVPN.quote("CRV1::\(crv.state)::\(a.response)"))")
+            return nil
+        }
+        let sc = OpenVPN.parseStaticChallenge(line)
+        let stored = authFailures == 0 ? Credentials.load(account) : nil
+        var a: OVPNAnswer
+        if let stored, sc == nil {
+            a = OVPNAnswer(username: stored.username, password: stored.password)
+        } else {
+            guard let asked = asking(ask, .login(tunnel: name, challenge: sc?.text, echo: sc?.echo ?? false, retry: authFailures > 0))
+            else { return .cancelled }
+            a = asked
+            if let stored, a.username.isEmpty, a.password.isEmpty { a.username = stored.username; a.password = stored.password }
+        }
+        if a.remember { Credentials.save(account, username: a.username, password: a.password) }
+        else if stored == nil || authFailures > 0 { Credentials.forget(account) }
+        let password = sc != nil
+            ? "SCRV1:\(Data(a.password.utf8).base64EncodedString()):\(Data(a.response.utf8).base64EncodedString())"
+            : a.password
+        _ = m.send("username \"Auth\" \(OpenVPN.quote(a.username))")
+        _ = m.send("password \"Auth\" \(OpenVPN.quote(password))")
+        return nil
     }
 }
 
 // MARK: - Keychain
 
-/// Logins and key passphrases per tunnel in the user's login Keychain (generic passwords).
+/// Logins and key passphrases in the user's login Keychain (generic passwords). They belong to the VPN server the
+/// config points at, not to the tunnel's name: renaming keeps them, and a config that now points at another
+/// server (even under an old name) never gets the previous server's password.
 enum Credentials {
     static let service = "WGToggle OpenVPN"
+
+    /// Keychain account for a config: hash of where it connects (remote/port/proto) and whom it trusts by name.
+    static func account(forConfig conf: String) -> String {
+        let id = OpenVPN.directives(conf).filter { ["remote", "port", "proto", "verify-x509-name"].contains($0[0]) }
+            .map { $0.joined(separator: " ").lowercased() }.sorted().joined(separator: "\n")
+        return "server-" + sha256(Data(id.utf8)).prefix(32)
+    }
+
+    /// Last account computed per tunnel name, for prefilling dialogs without reading configs on the main thread.
+    static let known = LockedBox<[String: String]>()
+
+    static func account(tunnelNamed name: String) -> String {
+        guard let t = listTunnels().first(where: { $0.name == name && $0.isOpenVPN }), let c = configText(t) else { return "tunnel-" + name }
+        let a = account(forConfig: c)
+        var k = known.get() ?? [:]; k[name] = a; known.set(k)
+        return a
+    }
+
+    /// Logins saved by 1.15/1.16 were keyed by tunnel name: move them over once.
+    static func migrateLegacy(_ name: String, to account: String) {
+        for (old, new) in [(name, account), (name + "-key", account + "-key")] where load(new) == nil {
+            guard let l = load(old) else { continue }
+            save(new, username: l.username, password: l.password)
+            forget(old)
+        }
+    }
+
+    /// When a tunnel is removed: forget its logins unless another tunnel uses the same server.
+    static func forgetIfUnused(_ removed: Tunnel) {
+        guard let c = configText(removed) else { return }
+        let a = account(forConfig: c)
+        let shared = listTunnels().contains { $0.isOpenVPN && $0.path != removed.path && configText($0).map(account(forConfig:)) == a }
+        if !shared { forget(a); forget(a + "-key") }
+        forget(removed.name); forget(removed.name + "-key")
+    }
 
     static func save(_ account: String, username: String, password: String) {
         let data = Data("\(username)\n\(password)".utf8)
@@ -495,18 +787,20 @@ enum Credentials {
 extension OpenVPN {
     /// Starts the daemon as root (helper if it can, else `asRoot`), then logs in over the management socket.
     /// `asRoot` runs a root shell command (app: password dialog; CLI: sudo). Throws with a readable message.
-    static func start(_ t: Tunnel, asRoot: (String) throws -> String, ask: OVPNAsker) throws -> String {
+    static func start(_ t: Tunnel, asRoot: (String) throws -> String, ask: @escaping OVPNAsker) throws -> String {
         guard let ovpn = binary() else {
             throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "openvpn isn't installed (brew install openvpn)"])
         }
+        let text = configText(t)
+        if let text { let p = policy(text); if !p.refused.isEmpty { throw refusal(t.name, p) } }
         var out = ""
-        if Helper.isInstalled && Helper.installedVersion >= 8 && t.path.hasPrefix(rootConfigDir + "/") {
-            out += try Helper.run(["ovpn-up", t.name])
+        if Helper.isInstalled && Helper.installedVersion >= 12 && t.path.hasPrefix(rootConfigDir + "/") {
+            out += try Helper.run(["ovpn-up", t.name])   // the helper checks the policy again on the root-owned file
         } else {
-            let own = configText(t).map(hasOwnUpDown) ?? false
             let c = try KeyVault.connectPath(t)
             defer { c.cleanup() }   // the daemon has read it by the time the launch returns; --persist-key keeps the key
-            out += try asRoot(launchCommand(name: t.name, config: c.path, user: NSUserName(), openvpn: ovpn, ownScripts: own))
+            out += try asRoot(launchCommand(name: t.name, config: c.path, user: NSUserName(), openvpn: ovpn,
+                                            ownScripts: text.map(hasOwnUpDown) ?? false))
         }
         Helper.invalidateCache()
         switch connect(t.name, ask: ask) {
@@ -525,12 +819,25 @@ extension OpenVPN {
         }
     }
 
-    /// Asks the daemon to exit over the management socket (no root needed); falls back to root kill.
-    @discardableResult
-    static func stop(_ t: Tunnel, asRoot: (String) throws -> String) -> String {
-        if stop(t.name) { return "\(t.name) stopped\n" }
-        if Helper.isInstalled && Helper.installedVersion >= 8, (try? Helper.run(["ovpn-down", t.name])) != nil { return "\(t.name) stopped\n" }
-        let pid = shellQuote(pidPath(t.name))
-        return (try? asRoot("[ -f \(pid) ] && kill \"$(cat \(pid))\"; sleep 1; true")) ?? ""
+    enum StopResult: Equatable { case stopped, alreadyStopped, timedOut, failed(String) }
+
+    /// Stops the daemon and checks it's gone: politely over the management session, then SIGTERM as root, then
+    /// SIGKILL as root (after which split DNS is repaired, since the daemon's down script couldn't run). Root steps
+    /// only signal a process verified to be this tunnel's openvpn, and never wait while holding the root lock.
+    static func stop(_ t: Tunnel, asRoot: (String) throws -> String) -> StopResult {
+        guard isRunning(t.name) else { OVPNSession.existing(socketPath(t.name))?.close(); return .alreadyStopped }
+        if stop(t.name) { return .stopped }
+        let helper = Helper.isInstalled && Helper.installedVersion >= 12
+        do {
+            Log.warn("\(t.name): openvpn didn't stop on request, sending SIGTERM")
+            _ = try helper ? Helper.run(["ovpn-down", t.name]) : asRoot(stopCommand(name: t.name, signal: "TERM"))
+            if waitGone(t.name, 8) { return .stopped }
+            Log.warn("\(t.name): openvpn ignored SIGTERM, sending SIGKILL")
+            _ = try helper ? Helper.run(["ovpn-kill", t.name])
+                           : asRoot(stopCommand(name: t.name, signal: "KILL") + "; sleep 0.5; /bin/bash -c \(shellQuote(SplitDNS.repairScript()))")
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+        return waitGone(t.name, 3) ? .stopped : .timedOut
     }
 }

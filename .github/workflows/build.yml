@@ -50,11 +50,12 @@ jobs:
 
       - name: Strict concurrency check (Swift 6 rules)
         run: |
-          out=$(swiftc -typecheck -strict-concurrency=complete -target arm64-apple-macos13 Sources/*.swift 2>&1 || true)
-          n=$(echo "$out" | grep -cE '^Sources/.*warning:' || true)
-          echo "$out" | grep -E '^Sources/.*warning:' || true
-          echo "strict concurrency warnings: $n"
-          test "$n" -eq 0
+          # A compile error must fail this step too (it used to count only warnings).
+          rc=0; out=$(swiftc -typecheck -strict-concurrency=complete -target arm64-apple-macos13 Sources/*.swift 2>&1) || rc=$?
+          n=$(echo "$out" | grep -cE '^Sources/.*(warning|error):' || true)
+          echo "$out" | grep -E '^Sources/.*(warning|error):' || true
+          echo "strict concurrency diagnostics: $n, exit code: $rc"
+          test "$rc" -eq 0 && test "$n" -eq 0
 
       - name: Build
         env:

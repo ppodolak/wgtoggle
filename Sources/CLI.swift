@@ -308,6 +308,8 @@ enum CLI {
             let r = OpenVPN.inlineFiles(text, baseDir: url.deletingLastPathComponent().path)
             guard r.missing.isEmpty else { fputs("wgtoggle import: files not found: \(r.missing.joined(separator: ", "))\n", stderr); return 1 }
             text = r.conf
+            let policy = OpenVPN.policy(text)
+            guard policy.refused.isEmpty else { fputs("wgtoggle import: \(OpenVPN.refusal(name, policy).localizedDescription)\n", stderr); return 1 }
         } else if !(text.contains("[Interface]") && text.contains("[Peer]") && !confValues(text, key: "privatekey").isEmpty) {
             fputs("wgtoggle import: not a WireGuard or OpenVPN client config\n", stderr); return 1
         }

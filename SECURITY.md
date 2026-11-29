@@ -27,16 +27,21 @@ How the app protects against these, and what it can't protect against, is descri
 
 ## Threat model
 
-**What WGToggle protects:** your WireGuard private keys, and root on your Mac. It configures tunnels as root and, in passwordless mode, installs a sudo rule.
+**What WGToggle protects:** your WireGuard private keys and OpenVPN logins, and root on your Mac. It configures tunnels as root and, in passwordless mode, installs a sudo rule.
 
 **Trust boundary: your macOS user account.** Anything running as you can already read your files, change Homebrew, change `WGToggle.app` itself, and wait for your next password prompt. WGToggle can't defend against that, and doesn't claim to. It does make sure that such code can't get root *without* you: no prompt is skipped, and nothing it can change is ever run as root without your password.
 
 | Asset / path | How it's protected |
 |---|---|
-| Root via passwordless mode | sudo allows exactly one root-owned script; it accepts only `up`/`down`/`meta`/`status`/`dns-repair`/`version`, validates names, and only runs root-owned configs in `/etc/wireguard` |
+| Root via passwordless mode | sudo allows exactly one root-owned script; it accepts only `up`/`down`/`meta`/`status`/`dns-repair`/`version`/`ovpn-up`/`ovpn-down`/`ovpn-kill`/`killswitch`/`hop-route`, validates names and arguments, and only runs root-owned configs in `/etc/wireguard` and `/etc/openvpn` |
 | Root via the tools it runs | system directories first in `PATH`; only system tools plus root-owned copies of WGToggle's core, `wireguard-go` and `openvpn` (passwordless mode or **Use Root-Owned VPN Tools**) |
-| OpenVPN logins | asked over the management socket (root-owned folder, socket handed only to you and restricted to your user); passwords only in your login Keychain, OTP codes never stored |
-| OpenVPN scripts (`up`, `plugin`, …) | shown and approved per config hash, like WireGuard hooks; WGToggle's own DNS script is root-owned |
+| OpenVPN config options | one policy, checked at import, before every connect, and again by the helper (its root-owned copy of WGToggle) on root-owned configs: options that write or read files as root (`status`, `log`, `writepid`, `tmp-dir`, `auth-user-pass FILE`, `askpass FILE`, file paths for `ca`/`cert`/`key`/…), include files (`config`, `cd`, `chroot`) or touch the management interface (`management*`) are refused; options that run programs or load code (`up`, `down`, `plugin`, `engine`, `providers`, `iproute`, …) must be approved per config hash. The parser follows OpenVPN's own rules (quotes, escapes, `--` prefixes, `<connection>` blocks) |
+| OpenVPN logins | asked over the management socket (root-owned folder, socket handed only to you and restricted to your user); one session per tunnel, kept open so a server's re-authentication is answered; passwords only in your login Keychain, keyed by the server the config points at (remote, port, protocol, verify-x509-name), not by its name; OTP codes never stored; removed with the last tunnel that uses them |
+| OpenVPN daemon identity | a PID file is never trusted alone: the process must be `openvpn`, started before the PID file was written (app) or have that PID file on its command line (root scripts), so a reused PID is never reported as the tunnel or signalled |
+| Stopping OpenVPN | management request, then SIGTERM, then SIGKILL (root, after the identity check), each followed by a check that the daemon is gone; after SIGKILL split DNS is repaired. Failures and timeouts are reported, not ignored |
+| OpenVPN daemon logs | `/var/run/wgtoggle-ovpn/NAME.log`, root-owned `0600` (umask 077), this run and the previous one only; not included in WGToggle's log export |
+| Server-pushed settings | routes come from the server; pushed DNS only becomes split DNS for pushed domains (validated as hostnames and IP addresses), never a global DNS change |
+| OpenVPN scripts (`up`, `plugin`, …) | shown and approved per config hash, like WireGuard hooks; WGToggle's own DNS script is root-owned and takes the same system-wide lock as every other resolver change, even when openvpn runs it on a reconnect |
 | Root via config hooks (`PostUp`…) | shown and approved per config hash before they run; configs in `/etc/wireguard` are root-owned |
 | Private keys | configs `0600`; keys redacted from logs, exports and privileged job output before it reaches disk; `meta` never prints key lines |
 | Privileged job output | root-owned `0711` directory with an unguessable `0600` output file handed to you only when complete; removed a minute later |

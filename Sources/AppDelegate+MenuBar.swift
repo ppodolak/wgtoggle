@@ -24,6 +24,11 @@ extension AppDelegate {
 
         if let busy {
             menu.addItem(disabled(busy))
+            for s in OVPNSession.loginsInProgress() {
+                let c = item("Cancel \(s.name) Login", #selector(cancelOVPNLogin(_:)))
+                c.representedObject = s.path
+                menu.addItem(c)
+            }
             menu.addItem(.separator())
         }
 

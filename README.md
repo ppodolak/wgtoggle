@@ -167,11 +167,15 @@ Each OpenVPN tunnel runs as its own `openvpn` daemon. WGToggle talks to it over 
 | Static challenge (`static-challenge` in the config) | the login dialog gets a one-time code field; the code is never stored |
 | Server challenge (CRV1, e.g. "Enter the code from your app") | a dialog with the server's question |
 
-A wrong password asks again (three tries), and nothing is left running if you cancel. Passwords live only in your login Keychain (`WGToggle OpenVPN`) and are never written to disk.
+A wrong password asks again (three tries), and nothing is left running if you cancel. If the server asks a running tunnel to log in again, the login dialog comes back. Passwords live only in your login Keychain (`WGToggle OpenVPN`) and are never written to disk.
 
 **Pushed DNS** (`dhcp-option DNS` + `dhcp-option DOMAIN`) becomes split DNS for those domains, the same way as for WireGuard, so it never takes over your other tunnels' DNS. A server that pushes DNS servers without a domain changes nothing. Routes the server pushes show up under **Live routes** in the Network Inspector.
 
-**Scripts** in a config (`up`, `down`, `plugin`, `script-security`, …) run as root, so they're shown for approval first, like WireGuard hooks. If a config has its own `up`/`down` scripts, WGToggle's pushed-DNS handling is off for it.
+**Scripts** in a config (`up`, `down`, `plugin`, `engine`, `script-security`, …) run as root, so they're shown for approval first, like WireGuard hooks. If a config has its own `up`/`down` scripts, WGToggle's pushed-DNS handling is off for it.
+
+**Refused options.** Options that would let a config write or read files as root, include other files or take over the daemon's management interface, log or PID file are refused, with the reason: `status`, `log`, `writepid`, `tmp-dir`, `config`, `cd`, `chroot`, `management…`, `auth-user-pass FILE`, `askpass FILE`, and file paths for `ca`/`cert`/`key`/`tls-auth`/… (import the config again to inline them). The passwordless helper checks this again on its root-owned copies.
+
+A login that's waiting on the server can be stopped with **Cancel Login** in the menu. Time you spend in a login dialog doesn't count toward the connect timeout. Remembered logins belong to the server the config connects to, so renaming a tunnel keeps them and a config for a different server never gets them.
 
 Passwordless mode covers OpenVPN too: it adds a root-owned copy of `openvpn` and its libraries, and moves `.ovpn` configs into root-owned `/etc/openvpn`.
 

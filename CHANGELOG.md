@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Security
+- **OpenVPN option policy**, enforced at import, before every connect and by the passwordless helper on root-owned configs: options that write or read files as root, include other files or touch the management interface are refused; more code-loading options (`engine`, `providers`, `iproute`, …) need approval.
+- The OpenVPN config parser follows OpenVPN's rules (single quotes, backslash escapes, `--` prefixes, `<connection>` blocks), so options can't hide from the checks.
+- A reused PID is never mistaken for a tunnel's openvpn or signalled: the process is identified, not just the PID file.
+- OpenVPN daemon logs are private (`0600`) and only this run and the previous one are kept.
+- OpenVPN logins in the Keychain are tied to the server a config points at, not its name. Existing logins move over once.
+
+### Fixed
+- Disconnecting OpenVPN checks that the daemon is gone (request, SIGTERM, then SIGKILL with split DNS repair) and reports a failure instead of ignoring it.
+- OpenVPN's DNS script takes the same root lock as other resolver changes, also on reconnects.
+- The strict concurrency CI check now fails on compile errors too.
+
+### Changed
+- One management session per OpenVPN tunnel for login, status and stop, instead of a new connection per status poll. A server asking a running tunnel to log in again gets the login dialog.
+- The OpenVPN connect timeout counts only time spent waiting on the network, not time in a login dialog. **Cancel Login** in the menu stops a login that's waiting on the server.
+- Passwordless helper v12 (update it from Settings).
+
 ## 1.16.0 - 2026-11-29
 
 ### Changed

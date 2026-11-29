@@ -121,6 +121,21 @@ sleep 1
 [[ ! -e /etc/resolver/ovpn-a.test ]] || fail "resolver left after disconnect"
 echo "ok  ovpn-cert"
 
+echo "== daemon log is private; a stale pid file never makes another process 'the tunnel'"
+[[ "$(sudo stat -f %Lp /var/run/wgtoggle-ovpn/ovpn-cert.log)" == 600 ]] || fail "daemon log isn't 0600"
+sleep 300 & SLEEPER=$!
+echo "$SLEEPER" | sudo tee /var/run/wgtoggle-ovpn/ovpn-cert.pid > /dev/null
+[[ "$(state ovpn-cert)" == down ]] || fail "reused PID reported as a running tunnel"
+"$W" down ovpn-cert > /dev/null 2>&1 || true
+kill -0 "$SLEEPER" || fail "down signalled an unrelated process"
+kill "$SLEEPER"; sudo rm -f /var/run/wgtoggle-ovpn/ovpn-cert.pid
+echo "ok  pid identity"
+
+echo "== option policy"
+printf 'client\ndev tun\nremote 127.0.0.1 11941\nstatus /tmp/wgt-status\n' > "$T/bad.ovpn"
+if "$W" import "$T/bad.ovpn" 2> /dev/null; then fail "config with 'status FILE' imported"; fi
+echo "ok  refused at import"
+
 echo "== logins"
 up_down ovpn-key WGTOGGLE_OVPN_KEY_PASSPHRASE=keypass
 up_down ovpn-pass WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=secret
@@ -144,5 +159,18 @@ grep -q "PRIVATE KEY" <<< "$(sudo -n $H meta ovpn-key)" && fail "meta leaked key
 grep -q "remote 127.0.0.1" <<< "$(sudo -n $H meta ovpn-key)" || fail "meta missing remote"
 up_down ovpn-cert
 up_down ovpn-pass WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=secret
+sudo cp "$T/bad.ovpn" /etc/openvpn/ovpn-bad.ovpn && sudo chmod 600 /etc/openvpn/ovpn-bad.ovpn
+if sudo -n $H ovpn-up ovpn-bad 2> /dev/null; then fail "helper started a refused config"; fi
+sudo rm -f /etc/openvpn/ovpn-bad.ovpn
+echo "ok  helper enforces the policy"
+# root stop path: SIGTERM via the helper; the daemon's DNS script takes the root lock without deadlocking
+"$W" up ovpn-cert || fail "ovpn-cert up (helper)"
+[[ -e /etc/resolver/ovpn-a.test ]] || fail "split DNS missing (helper)"
+sudo -n $H ovpn-down ovpn-cert || fail "helper ovpn-down"
+for i in $(seq 1 40); do [[ "$(state ovpn-cert)" == down ]] && break; sleep 0.25; done
+[[ "$(state ovpn-cert)" == down ]] || fail "helper ovpn-down didn't stop the daemon"
+sleep 1
+[[ ! -e /etc/resolver/ovpn-a.test ]] || fail "resolver left after a root stop"
+echo "ok  root stop path"
 sudo rm -f /etc/sudoers.d/wgtoggle && sudo rm -rf /Library/PrivilegedHelperTools/wgtoggle /etc/openvpn/ovpn-*.ovpn
 echo "OPENVPN INTEGRATION PASSED"

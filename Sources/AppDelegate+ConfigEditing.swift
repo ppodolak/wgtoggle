@@ -112,6 +112,11 @@ extension AppDelegate {
                 }
                 contents = r.conf
             }
+            let policy = OpenVPN.policy(contents)
+            guard policy.refused.isEmpty else {
+                alert("Can't add \(suggestedName)", OpenVPN.refusal(suggestedName, policy).localizedDescription)
+                return
+            }
         } else {
             guard contents.contains("[Interface]"), contents.contains("[Peer]"),
                   !confValues(contents, key: "privatekey").isEmpty || contents.contains(KeyVault.wgMarker) else {
@@ -212,6 +217,7 @@ extension AppDelegate {
         Log.info("remove: \(t.name) (\(path))")
         var cmd = ""
         if t.isUp && t.isOpenVPN { _ = OpenVPN.stop(t.name) }
+        if t.isOpenVPN { Credentials.forgetIfUnused(t) }
         if t.isUp && !t.isOpenVPN { cmd = wgCore("down", name: t.name) + "; " }
         if t.isUp || (try? FileManager.default.removeItem(atPath: path)) == nil {
             run(cmd + "rm -f \(shellQuote(path))", what: "remove \(t.name)")
