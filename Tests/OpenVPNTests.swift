@@ -168,6 +168,7 @@ func runOpenVPNTests() {
     try! OpenVPN.dnsScript(resolverDir: R, markerDir: M, wgRunDir: W, ovpnRunDir: O, lock: base + "/lock").write(toFile: scriptPath, atomically: true, encoding: .utf8)
     func dns(_ type: String, env extra: [String: String] = [:]) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/bash"); p.arguments = [scriptPath]
+        p.arguments = ["-c", "umask 077; exec /bin/bash \"$0\"", scriptPath]
         p.environment = ["script_type": type, "dev": "utun20", "WGT_NAME": "office", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"].merging(extra) { $1 }
         try! p.run(); p.waitUntilExit()
     }
@@ -176,6 +177,7 @@ func runOpenVPNTests() {
     dns("up", env: pushed)
     let res1 = (try? String(contentsOfFile: R + "/ovpn.test", encoding: .utf8)) ?? ""
     check(res1 == "nameserver 10.77.0.1\n", "pushed DOMAIN + DNS become split DNS; junk values ignored")
+    check(((try? FileManager.default.attributesOfItem(atPath: R + "/ovpn.test"))?[.posixPermissions] as? Int) == 0o644, "resolver file is world-readable even under umask 077")
     check(((try? FileManager.default.contentsOfDirectory(atPath: R)) ?? []) == ["ovpn.test"], "no resolver for an injected domain")
     dns("down")
     check(!FileManager.default.fileExists(atPath: R + "/ovpn.test"), "resolver removed on disconnect")

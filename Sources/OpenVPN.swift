@@ -355,6 +355,7 @@ enum OpenVPN {
         if [ -z "${WGT_LOCKED:-}" ]; then
           WGT_LOCKED=1 /usr/bin/lockf -k -t 30 \#(L) /bin/bash "$0" "$@" && exit 0
         fi
+        umask 022   # resolver files must be world-readable (openvpn runs us with the launch script's umask 077)
         R=\#(R); M=\#(M); W=\#(W); O=\#(O)
         \#(pidCheck)
         dev="${dev:-$1}"; name="${WGT_NAME:-unknown}"
