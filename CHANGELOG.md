@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.17.0 - 2026-11-29
+
 ### Security
 - **OpenVPN option policy**, enforced at import, before every connect and by the passwordless helper on root-owned configs: options that write or read files as root, include other files or touch the management interface are refused; more code-loading options (`engine`, `providers`, `iproute`, …) need approval.
 - The OpenVPN config parser follows OpenVPN's rules (single quotes, backslash escapes, `--` prefixes, `<connection>` blocks), so options can't hide from the checks.
