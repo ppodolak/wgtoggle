@@ -38,7 +38,7 @@ enum Helper {
     export PATH="$H:/usr/bin:/bin:/usr/sbin:/sbin"
     DIR=/etc/wireguard
     cmd="${1:-}"; name="${2:-}"
-    [[ $# -le 2 ]] || { echo "too many arguments" >&2; exit 2; }
+    [[ $# -le 2 || "$cmd" == killswitch ]] || { echo "too many arguments" >&2; exit 2; }
     check_conf() {
       [[ "$name" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || { echo "invalid tunnel name" >&2; exit 2; }
       conf="$DIR/$name.conf"
@@ -54,7 +54,7 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 8 ;;
+      version) echo 9 ;;
       dns-repair)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c \#(shellQuote(SplitDNS.repairScript())) ;;
       up|down)
@@ -78,6 +78,10 @@ enum Helper {
         dns="$H/ovpn-dns.sh"
         if grep -qiE '^[[:space:]]*(up|down)[[:space:]]' "$conf"; then dns=""; fi
         exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/bash" "$H/ovpn-launch" "$name" "$u" "$conf" "$H/openvpn" "$dns" ;;
+      killswitch)
+        # Per-tunnel kill switch: every argument must be a network (validated again by the script).
+        shift
+        exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash "$H/killswitch.sh" "$@" ;;
       ovpn-down)
         [[ "$name" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || { echo "invalid tunnel name" >&2; exit 2; }
         pid="\#(OpenVPN.runDir)/$name.pid"
@@ -221,7 +225,10 @@ enum Helper {
         cat > "$NEW/ovpn-dns.sh" <<'OVPNDNS'
         \#(OpenVPN.dnsScript())
         OVPNDNS
-        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wg-quick "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-dns.sh
+        cat > "$NEW/killswitch.sh" <<'KILLSWITCH'
+        \#(KillSwitch.script)
+        KILLSWITCH
+        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wg-quick "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-dns.sh "$NEW"/killswitch.sh
         if [[ -f "$NEW/openvpn" ]]; then chmod 755 "$NEW/openvpn"; fi
         mkdir -p /Library/PrivilegedHelperTools
         touchpath "$H"; rm -rf "$H"; mv "$NEW" "$H"
@@ -291,7 +298,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 8
+    static let currentVersion = 9
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false

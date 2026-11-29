@@ -57,6 +57,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     Log.warn("passwordless helper v\(v) is older than v\(Helper.currentVersion)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { Notify.helperUpdateNeeded(installed: v) }
                 }
+                // pf rules don't survive a reboot: re-arm the kill switch (silently with the helper, else ask).
+                if !KillSwitch.tunnels.isEmpty && !KillSwitch.isActive {
+                    if v >= 9 { _ = try? KillSwitch.apply(asRoot: { _ in "" }) }
+                    else { DispatchQueue.main.async { Notify.post(title: "Kill switch is off since restart", body: "Menu → Kill Switch → Turn On Again.") } }
+                }
                 // After a crash or reboot, resolvers of tunnels that aren't running anymore can be left behind.
                 // v7+ takes the system-wide root lock, so this can't overlap a connect or an install.
                 if v >= 7, let out = try? Helper.run(["dns-repair"]), !out.contains("nothing to repair"), !out.isEmpty {

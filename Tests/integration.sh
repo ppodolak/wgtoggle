@@ -32,6 +32,28 @@ grep -q "10.99.1" <<< "$(netstat -rn -f inet)" || fail "route not installed"
 "$W" down ci
 [[ "$(state ci)" == down ]] || fail "expected down after wgtoggle down"
 
+echo "== kill switch (real pf): a protected tunnel that's down blocks its networks"
+cat > "$CONF_DIR/ks.conf" <<CONF
+[Interface]
+PrivateKey = $(wg genkey)
+Address = 10.98.0.2/32
+
+[Peer]
+PublicKey = $(wg genkey | wg pubkey)
+Endpoint = 127.0.0.1:51821
+AllowedIPs = 1.1.1.1/32
+CONF
+chmod 600 "$CONF_DIR/ks.conf"
+curl -sm8 -o /dev/null https://1.1.1.1 || fail "1.1.1.1 not reachable before the test"
+"$W" killswitch on ks
+grep -q "1.1.1.1/32" <<< "$("$W" killswitch status)" || fail "kill switch not active"
+if curl -sm5 -o /dev/null https://1.1.1.1; then fail "kill switch didn't block the protected network"; fi
+curl -sm8 -o /dev/null https://example.com || fail "kill switch blocked unrelated internet"
+"$W" killswitch disable
+curl -sm8 -o /dev/null https://1.1.1.1 || fail "still blocked after turning the kill switch off"
+grep -q "not active" <<< "$("$W" killswitch status)" || fail "kill switch still reported active"
+rm -f "$CONF_DIR/ks.conf"
+
 echo "== passwordless helper: real install"
 "$APP/Contents/MacOS/WGToggle" --diagnose --print-installer > /tmp/wgt-install.sh
 sudo /bin/bash /tmp/wgt-install.sh

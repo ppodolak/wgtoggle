@@ -350,3 +350,15 @@ extension AppDelegate {
         Log.info("\(name): connectivity check set to \(ok)")
     }
 }
+
+extension AppDelegate {
+    @objc func toggleKillSwitch(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        if KillSwitch.tunnels.contains(name) { KillSwitch.tunnels.remove(name) } else { KillSwitch.tunnels.insert(name) }
+        reapplyKillSwitch()
+    }
+
+    @objc func reapplyKillSwitch() {
+        runTask(what: "kill switch", status: "Updating kill switch…") { try KillSwitch.apply(asRoot: { try runAsAdmin($0) }) }
+    }
+}

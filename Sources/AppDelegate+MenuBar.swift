@@ -91,6 +91,16 @@ extension AppDelegate {
             }))
         }
         if !tunnels.isEmpty {
+            var ks: [NSMenuItem] = [disabled(KillSwitch.isActive ? "On: blocks these tunnels' networks while they're down"
+                                                                  : "Block a tunnel's networks while it's down")]
+            ks += tunnels.map { t in
+                let mi = item(t.name, #selector(toggleKillSwitch(_:)))
+                mi.representedObject = t.name
+                mi.state = KillSwitch.tunnels.contains(t.name) ? .on : .off
+                return mi
+            }
+            if !KillSwitch.tunnels.isEmpty && !KillSwitch.isActive { ks.append(item("Turn On Again (off since restart)", #selector(reapplyKillSwitch))) }
+            menu.addItem(submenu(KillSwitch.isActive ? "Kill Switch (on)" : "Kill Switch", ks))
             menu.addItem(submenu("Connectivity Check", tunnels.map { t in
                 let target = ConnectivityCheck.targets[t.name]
                 let mi = item(target.map { "\(t.name): \($0)…" } ?? "\(t.name)…", #selector(editConnectivityCheck(_:)))

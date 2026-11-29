@@ -18,6 +18,7 @@ enum CLI {
           dns                   active split-DNS resolvers (/etc/resolver)
           dns repair            clean up resolvers left by crashed tunnels or a reboot
           import FILE [NAME]    add a WireGuard .conf or OpenVPN .ovpn (referenced files are inlined)
+          killswitch [on|off NAME…]  block a tunnel's networks while it's down (status, apply, disable)
           check NAME [TARGET]   show or set a connectivity check (host:port or http(s) URL); --clear removes it
           health                run every configured check now (exit 1 if one fails, 4 if a state is unknown)
           version               app and wireguard-tools versions
@@ -108,6 +109,27 @@ enum CLI {
             return 0
         case "import":
             return importConfig(rest)
+        case "killswitch":
+            // killswitch [status] | on NAME… | off NAME… | apply | disable
+            let sub = rest.first ?? "status"
+            let names = Array(rest.dropFirst())
+            let known = Set(listTunnels().map(\.name))
+            if let bad = names.first(where: { !known.contains($0) }) { fputs("wgtoggle killswitch: no tunnel named \(bad)\n", stderr); return 2 }
+            switch sub {
+            case "status":
+                print("protected tunnels: \(KillSwitch.tunnels.sorted().joined(separator: ", ").isEmpty ? "none" : KillSwitch.tunnels.sorted().joined(separator: ", "))")
+                print(KillSwitch.isActive ? "active, blocking: \(KillSwitch.activeNets.joined(separator: ", "))" : "not active")
+                return 0
+            case "on": KillSwitch.tunnels.formUnion(names)
+            case "off": KillSwitch.tunnels.subtract(names)
+            case "disable": KillSwitch.tunnels = []
+            case "apply": break
+            default: fputs("usage: wgtoggle killswitch [status | on NAME… | off NAME… | apply | disable]\n", stderr); return 2
+            }
+            return withLock {
+                do { print(try KillSwitch.apply(asRoot: sudoRoot), terminator: ""); return 0 }
+                catch { fputs("wgtoggle killswitch: \(error.localizedDescription)\n", stderr); return 1 }
+            }
         case "check":
             guard let name = rest.first, listTunnels().contains(where: { $0.name == name }) else {
                 fputs("wgtoggle check: name a tunnel\n", stderr); return 2

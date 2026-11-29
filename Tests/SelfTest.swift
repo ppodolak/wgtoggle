@@ -247,6 +247,22 @@ do {   // a real listener on 127.0.0.1 and a closed port
     check(!closed.ok, "TCP check fails on a closed port (\(closed.detail))")
 }
 
+print("kill switch")
+do {
+    let dir = NSTemporaryDirectory() + "kswtest-\(UUID().uuidString.prefix(6))"
+    try! FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try! "[Interface]\nPrivateKey = A\n[Peer]\nAllowedIPs = 10.40.0.0/16, 0.0.0.0/0, 128.0.0.0/1, fd40::/48\n".write(toFile: dir + "/a.conf", atomically: true, encoding: .utf8)
+    try! "client\nremote x 1\nroute 10.41.0.0 255.255.0.0\n".write(toFile: dir + "/b.ovpn", atomically: true, encoding: .utf8)
+    let n = KillSwitch.nets(for: [Tunnel(name: "a", path: dir + "/a.conf"), Tunnel(name: "b", path: dir + "/b.ovpn")])
+    check(n.nets == ["10.40.0.0/16", "fd40::/48", "10.41.0.0/16"], "protected networks from WireGuard and OpenVPN configs (\(n.nets))")
+    check(n.skipped.count == 2, "default-like routes never blocked (would cut the internet)")
+    check(bashN(KillSwitch.script) && KillSwitch.command(["10.40.0.0/16"]).contains("'10.40.0.0/16'"), "kill switch script parses, networks quoted")
+    let bad = Process(); bad.executableURL = URL(fileURLWithPath: "/bin/bash"); bad.arguments = ["-c", KillSwitch.script, "ks", "10.0.0.0/8;rm"]
+    bad.standardError = FileHandle.nullDevice; bad.standardOutput = FileHandle.nullDevice; try! bad.run(); bad.waitUntilExit()
+    check(bad.terminationStatus == 2, "kill switch script rejects anything that isn't a network")
+    try? FileManager.default.removeItem(atPath: dir)
+}
+
 print("restart backoff")
 let now = Date()
 check(restartDelay(previous: [], now: now) == 10, "first restart after 10s")
