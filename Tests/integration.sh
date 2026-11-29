@@ -206,7 +206,8 @@ echo "block drop out quick inet from any to 192.0.2.77" | sudo pfctl -q -a com.a
 if "$W" killswitch verify > /dev/null 2>&1; then fail "tampered rules passed verification"; fi
 "$W" killswitch apply > /dev/null
 "$W" killswitch verify > /dev/null || fail "reloaded rules don't verify"
-curl -sm8 -o /dev/null https://example.com || fail "kill switch blocked unrelated internet"
+reachable() { for i in 1 2 3; do curl -sm10 -o /dev/null "$1" && return 0; sleep 2; done; return 1; }   # runner networks hiccup
+reachable https://example.com || fail "kill switch blocked unrelated internet"
 rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
 grep -q "block return out quick inet from any to 1.1.1.1" <<< "$rules" || fail "no block rule for the down tunnel: $rules"
 ! grep -qE "on (en|bridge)[0-9]" <<< "$rules" || fail "rules name physical interfaces (new adapters wouldn't be covered)"
