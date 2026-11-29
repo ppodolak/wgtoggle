@@ -25,11 +25,14 @@ extension AppDelegate {
         Log.info("wg-quick \(verb): \(allowed.map(\.name).joined(separator: ", "))")
         // "up" stops at the first failure; "down" keeps going so one bad tunnel doesn't strand others.
         // Passwordless for root-owned /etc/wireguard configs when the helper is installed.
-        let viaHelper = Helper.isInstalled ? allowed.filter { $0.path.hasPrefix(Helper.configDir + "/") } : []
-        let viaAdmin = allowed.filter { t in !viaHelper.contains { $0.path == t.path } }
+        let ovpn = allowed.filter(\.isOpenVPN)
+        let wg = allowed.filter { !$0.isOpenVPN }
+        let viaHelper = Helper.isInstalled ? wg.filter { $0.path.hasPrefix(Helper.configDir + "/") } : []
+        let viaAdmin = wg.filter { t in !viaHelper.contains { $0.path == t.path } }
         let cmd = viaAdmin.map { wgQuick(verb, $0.path) }.joined(separator: up ? " && " : "; ")
         let names = allowed.map(\.name).joined(separator: ", ")
-        runTask(what: "wg-quick \(verb)", status: "\(up ? "Connecting" : "Disconnecting") \(names)…", needsPrompt: !viaAdmin.isEmpty) {
+        let ask = ovpnAsker()
+        runTask(what: ovpn.isEmpty ? "wg-quick \(verb)" : "\(verb) \(names)", status: "\(up ? "Connecting" : "Disconnecting") \(names)…", needsPrompt: !viaAdmin.isEmpty) {
             var out = ""
             for t in viaHelper {
                 do { out += try Helper.run([verb, t.name]) } catch {
@@ -38,6 +41,10 @@ extension AppDelegate {
                 }
             }
             if !cmd.isEmpty { out += try runAsAdmin(cmd) }
+            for t in ovpn {
+                if up { out += try OpenVPN.start(t, asRoot: { try runAsAdmin($0) }, ask: ask) }
+                else { out += OpenVPN.stop(t, asRoot: { try runAsAdmin($0) }) }
+            }
             return out
         }
     }
@@ -51,7 +58,7 @@ extension AppDelegate {
             Notify.error("Can't read \(t.name)", t.path)
             return false
         }
-        let hooks = hookLines(String(decoding: data, as: UTF8.self))
+        let hooks = rootRunLines(String(decoding: data, as: UTF8.self))
         if hooks.isEmpty || HookApproval.isApproved(data) { return true }
         Log.warn("\(t.name) has unapproved hooks (\(hooks.count) lines) — asking user")
         guard approveHooks(name: t.name, hooks: hooks) else {
@@ -226,6 +233,14 @@ extension AppDelegate {
     }
 
     func restart(_ t: Tunnel) {
+        if t.isOpenVPN {
+            let ask = ovpnAsker()
+            runTask(what: "restart \(t.name)", status: "Restarting \(t.name)…") {
+                OpenVPN.stop(t, asRoot: { try runAsAdmin($0) })
+                return try OpenVPN.start(t, asRoot: { try runAsAdmin($0) }, ask: ask)
+            }
+            return
+        }
         let viaHelper = Helper.isInstalled && t.path.hasPrefix(Helper.configDir + "/")
         runTask(what: "restart \(t.name)", status: "Restarting \(t.name)…", needsPrompt: !viaHelper) {
             if viaHelper {

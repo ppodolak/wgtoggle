@@ -19,6 +19,8 @@ struct TunnelStats {
     var stalePeers: [String] = []
     /// Last connectivity check result for this tunnel (nil = no check configured or not run yet).
     var check: (ok: Bool, detail: String)?
+    /// OpenVPN only: management state (CONNECTED, RECONNECTING, AUTH, …).
+    var ovpnState: String?
 }
 
 /// A peer is stale when something was sent to it during the window but its handshake is old or missing.
@@ -124,6 +126,31 @@ final class HealthMonitor: @unchecked Sendable {
 
         for t in tunnels where t.isUp {
             var s = TunnelStats()
+            if t.isOpenVPN {
+                // OpenVPN knows its own state: anything but CONNECTED for a whole window means stuck.
+                if let q = OpenVPN.query(t.name) {
+                    s.ovpnState = q.state
+                    s.rx = q.rx; s.tx = q.tx
+                    s.address = q.localIP
+                    s.iface = q.localIP.flatMap { ip in table.first { $0.value.addrs.contains(ip) }?.key }
+                    var hist = (samples[t.name] ?? []).filter { now.timeIntervalSince($0.0) <= Self.window + 10 }
+                    if q.state == "CONNECTED" { hist = [] } else { hist.append((now, s.rx, s.tx)) }
+                    samples[t.name] = hist
+                    s.stuck = hist.first.map { now.timeIntervalSince($0.0) >= Self.window } ?? false
+                }
+                if let target = ConnectivityCheck.targets[t.name] {
+                    if checks[t.name].map({ now.timeIntervalSince($0.at) >= 30 }) ?? true {
+                        let r = ConnectivityCheck.run(target)
+                        if !r.ok && checks[t.name]?.ok != false { newlyFailedChecks.append(t.name) }
+                        checks[t.name] = (now, r.ok, r.detail)
+                    }
+                    if let c = checks[t.name] { s.check = (c.ok, c.detail) }
+                }
+                if s.stuck && !notifiedStuck.contains(t.name) { newlyStuck.append(t.name); notifiedStuck.insert(t.name) }
+                if !s.stuck { notifiedStuck.remove(t.name) }
+                newStats[t.name] = s
+                continue
+            }
             if let h = helper[t.name] {
                 s.iface = h.iface
                 s.handshake = h.handshake
@@ -216,4 +243,33 @@ func restartDelay(previous: [Date], now: Date = Date()) -> TimeInterval? {
 /// config, i.e. the same key, is connected on another device and the server keeps switching between them.
 func suspectSharedConfig(episodes: [Date], now: Date = Date()) -> Bool {
     episodes.filter { now.timeIntervalSince($0) < 15 * 60 }.count >= 2
+}
+
+/// Live routes per interface from the routing table (`netstat -rn`), IPv4 and IPv6. Shows what a tunnel
+/// really routes, including routes an OpenVPN server pushed at connect time.
+func liveRoutes() -> [String: [String]] {
+    let p = Process(), pipe = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
+    p.arguments = ["-rn"]
+    p.standardOutput = pipe
+    guard (try? p.run()) != nil else { return [:] }
+    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    p.waitUntilExit()
+    return parseRoutes(out)
+}
+
+/// netstat -rn text → iface → destinations (utun interfaces only; host routes to the tunnel's own address skipped).
+func parseRoutes(_ text: String) -> [String: [String]] {
+    var r: [String: [String]] = [:]
+    for line in text.split(separator: "\n") {
+        let f = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard f.count >= 4, let iface = f.first(where: { $0.hasPrefix("utun") }), let dest = f.first,
+              dest != "Destination", !dest.hasPrefix("fe80") else { continue }
+        // macOS gives every utun a scoped default and IPv6 multicast routes; full-tunnel VPNs use 0/1 + 128.0/1.
+        if dest == "default" || dest.hasPrefix("ff0") || dest.contains("%") { continue }
+        let flags = f.count > 2 ? f[2] : ""
+        if flags.contains("H") && !dest.contains("/") && f[1] == dest { continue }   // the interface's own address
+        r[iface, default: []].append(dest)
+    }
+    return r.mapValues { Array(Set($0)).sorted() }
 }

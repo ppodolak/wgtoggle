@@ -46,17 +46,42 @@ enum Helper {
       [[ "$(stat -f %u "$conf")" == 0 && "$(stat -f %u "$DIR")" == 0 ]] || { echo "$conf must be owned by root" >&2; exit 2; }
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
+    check_ovpn() {
+      [[ "$name" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || { echo "invalid tunnel name" >&2; exit 2; }
+      conf="/etc/openvpn/$name.ovpn"
+      [[ -f "$conf" && ! -L "$conf" ]] || { echo "no such tunnel: $conf" >&2; exit 2; }
+      [[ "$(stat -f %u "$conf")" == 0 && "$(stat -f %u /etc/openvpn)" == 0 ]] || { echo "$conf must be owned by root" >&2; exit 2; }
+      [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
+    }
     case "$cmd" in
-      version) echo 7 ;;
+      version) echo 8 ;;
       dns-repair)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c \#(shellQuote(SplitDNS.repairScript())) ;;
       up|down)
         check_conf
         exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/bash" "$H/wg-quick" "$cmd" "$conf" ;;
       meta)
-        # Routing/DNS/hook lines for conflict checks. Never prints PrivateKey or PresharedKey.
-        check_conf
-        grep -iE '^[[:space:]]*(\[Interface\]|\[Peer\]|Address|AllowedIPs|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*(=|$)' "$conf" || true ;;
+        # Routing/DNS/script lines for conflict checks. Never prints keys (WireGuard keys or OpenVPN key blocks).
+        if [[ -e "/etc/openvpn/$name.ovpn" ]]; then
+          check_ovpn
+          grep -iE '^[[:space:]]*(client|dev|remote|route|route-ipv6|dhcp-option|static-challenge|auth-user-pass|up|down|route-up|route-pre-down|ipchange|tls-verify|auth-user-pass-verify|plugin|script-security|setenv|setenv-safe)([[:space:]]|$)' "$conf" || true
+        else
+          check_conf
+          grep -iE '^[[:space:]]*(\[Interface\]|\[Peer\]|Address|AllowedIPs|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*(=|$)' "$conf" || true
+        fi ;;
+      ovpn-up)
+        # Start a root-owned OpenVPN config; the management socket goes to the user who ran sudo.
+        check_ovpn
+        u="${SUDO_USER:-}"
+        [[ "$u" =~ ^[a-zA-Z0-9._-]+$ ]] || { echo "unknown user" >&2; exit 2; }
+        [[ -x "$H/openvpn" ]] || { echo "openvpn isn't part of the helper: update the helper after brew install openvpn" >&2; exit 2; }
+        dns="$H/ovpn-dns.sh"
+        if grep -qiE '^[[:space:]]*(up|down)[[:space:]]' "$conf"; then dns=""; fi
+        exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/bash" "$H/ovpn-launch" "$name" "$u" "$conf" "$H/openvpn" "$dns" ;;
+      ovpn-down)
+        [[ "$name" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || { echo "invalid tunnel name" >&2; exit 2; }
+        pid="\#(OpenVPN.runDir)/$name.pid"
+        if [[ -f "$pid" ]]; then kill "$(cat "$pid")" 2>/dev/null || true; fi ;;
       status)
         # name iface latest-handshake rx tx   (no keys are printed)
         emitted=0
@@ -74,7 +99,7 @@ enum Helper {
           done
         done
         echo "end $emitted" ;;   # completeness marker: number of tunnel lines above
-      *) echo "usage: wgtoggle-helper up|down|meta NAME | status | dns-repair | version" >&2; exit 2 ;;
+      *) echo "usage: wgtoggle-helper up|down|meta|ovpn-up|ovpn-down NAME | status | dns-repair | version" >&2; exit 2 ;;
     esac
     """#
 
@@ -91,7 +116,8 @@ enum Helper {
     static func installer(user: String, moveFrom: [String], sudoers withRule: Bool = true) -> String {
         let moves = moveFrom.map { src -> String in
             let name = ((src as NSString).lastPathComponent as NSString).deletingPathExtension
-            let dest = shellQuote("\(configDir)/\(name).conf")
+            let dest = src.hasSuffix(".ovpn") || OpenVPN.configDirs.contains((src as NSString).deletingLastPathComponent)
+                ? shellQuote("\(OpenVPN.rootConfigDir)/\(name).ovpn") : shellQuote("\(configDir)/\(name).conf")
             // record for rollback, copy, then verify byte for byte (set -e aborts and rolls back on mismatch)
             return """
                 touchpath \(dest)
@@ -160,11 +186,15 @@ enum Helper {
           src=$(/usr/bin/readlink -f "$BREW/bin/$b") || { echo "missing $b" >&2; exit 1; }
           cp "$src" "$NEW/$b"
         done
+        # OpenVPN is optional: copied when it's installed.
+        for p in "$BREW/sbin/openvpn" "$BREW/bin/openvpn"; do
+          if [[ -x "$p" ]]; then cp "$(/usr/bin/readlink -f "$p")" "$NEW/openvpn"; break; fi
+        done
         # Bundle Homebrew dylibs (bash needs readline/ncurses/gettext) and point binaries at the copies.
         changed=1
         while [[ $changed == 1 ]]; do
           changed=0
-          for f in "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/lib/*.dylib; do
+          for f in "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/openvpn "$NEW"/lib/*.dylib; do
             [[ -f "$f" ]] || continue
             for dep in $(otool -L "$f" | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local/(opt|Cellar|lib))' || true); do
               base=$(basename "$dep")
@@ -178,13 +208,21 @@ enum Helper {
           done
         done
         for l in "$NEW"/lib/*.dylib; do [[ -f "$l" ]] && install_name_tool -id "@loader_path/$(basename "$l")" "$l" 2>/dev/null; done
-        for f in "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/lib/*.dylib; do [[ -f "$f" ]] && codesign -f -s - "$f" 2>/dev/null; done
+        for f in "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/openvpn "$NEW"/lib/*.dylib; do [[ -f "$f" ]] && codesign -f -s - "$f" 2>/dev/null; done
+        if [[ -f "$NEW/openvpn" ]]; then "$NEW/openvpn" --version > /dev/null || { echo "bundled openvpn does not run" >&2; exit 1; }; fi
         "$NEW/bash" -c 'exit 0' || { echo "bundled bash does not run" >&2; exit 1; }
         sed -i '' "1s|.*|#!$H/bash|" "$NEW/wg-quick"
         cat > "$NEW/wgtoggle-helper" <<'HELPER'
         \#(script)
         HELPER
-        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wg-quick "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/wgtoggle-helper
+        cat > "$NEW/ovpn-launch" <<'OVPNLAUNCH'
+        \#(OpenVPN.launchScript)
+        OVPNLAUNCH
+        cat > "$NEW/ovpn-dns.sh" <<'OVPNDNS'
+        \#(OpenVPN.dnsScript())
+        OVPNDNS
+        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wg-quick "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-dns.sh
+        if [[ -f "$NEW/openvpn" ]]; then chmod 755 "$NEW/openvpn"; fi
         mkdir -p /Library/PrivilegedHelperTools
         touchpath "$H"; rm -rf "$H"; mv "$NEW" "$H"
         touchpath "$S"
@@ -207,6 +245,7 @@ enum Helper {
         install -o root -g wheel -m 440 "$RULE" \#(sudoers); rm -f "$RULE"
 
         mkdir -p \#(configDir); chown root:wheel \#(configDir); chmod 755 \#(configDir)
+        mkdir -p \#(OpenVPN.rootConfigDir); chown root:wheel \#(OpenVPN.rootConfigDir); chmod 755 \#(OpenVPN.rootConfigDir)
         \#(moves)
         """#
     }
@@ -252,7 +291,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 7
+    static let currentVersion = 8
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false

@@ -7,6 +7,8 @@ import SwiftUI
 
 struct InspectorTunnel: Identifiable {
     let id: String
+    var kind = "WireGuard"
+    var live: [String] = []      // routes really in the routing table right now (incl. server-pushed)
     let state: Tunnel.State
     let address: String?
     let routes: [String]
@@ -34,13 +36,18 @@ struct InspectorSnapshot {
             return snap
         }
         let tunnels = listTunnels()
+        let routesNow = liveRoutes(), table = interfaceTable()
         var texts: [(name: String, conf: String)] = []
         for t in tunnels {
             let text = configText(t)
             if let text { texts.append((t.name, text)) }
+            let ovpn = t.isOpenVPN ? OpenVPN.query(t.name) : nil
+            let address = ovpn?.localIP ?? tunnelAddress(t.path)
+            let iface = address.flatMap { a in table.first { $0.value.addrs.contains(a) }?.key }
             snap.tunnels.append(InspectorTunnel(
-                id: t.name, state: t.state, address: tunnelAddress(t.path),
-                routes: text.map(allowedIPs) ?? [],
+                id: t.name, kind: t.isOpenVPN ? "OpenVPN" : "WireGuard", live: iface.map { routesNow[$0] ?? [] } ?? [],
+                state: t.state, address: address,
+                routes: text.map(tunnelRoutes) ?? [],
                 dnsDomains: text.map { Array(resolverDomains($0)).sorted() + confValues($0, key: "dns") } ?? [],
                 check: ConnectivityCheck.targets[t.name], readable: text != nil))
         }
@@ -81,6 +88,7 @@ struct NetworkInspectorView: View {
                             Image(systemName: t.state == .up ? "checkmark.shield" : t.state == .down ? "shield" : "questionmark.circle")
                                 .foregroundStyle(t.state == .up ? Color.green : .secondary)
                             Text(t.id).font(.headline)
+                            Text(t.kind).font(.caption).foregroundStyle(.tertiary)
                             Text(t.state == .up ? "up" : t.state == .down ? "down" : "unknown").foregroundStyle(.secondary)
                             if let a = t.address { Text(a).font(.callout.monospaced()).foregroundStyle(.secondary) }
                         }
@@ -89,6 +97,9 @@ struct NetworkInspectorView: View {
                         }
                         if !t.routes.isEmpty {
                             Text("Routes: " + t.routes.joined(separator: ", ")).font(.callout.monospaced()).textSelection(.enabled)
+                        }
+                        if !t.live.isEmpty && Set(t.live) != Set(t.routes) {
+                            Text("Live routes: " + t.live.joined(separator: ", ")).font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                         }
                         if !t.dnsDomains.isEmpty {
                             Text("DNS: " + t.dnsDomains.joined(separator: ", ")).font(.callout).foregroundStyle(.secondary)

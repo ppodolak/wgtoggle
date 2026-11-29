@@ -17,6 +17,7 @@ enum CLI {
           conflicts             overlapping routes, default routes, shared DNS domains
           dns                   active split-DNS resolvers (/etc/resolver)
           dns repair            clean up resolvers left by crashed tunnels or a reboot
+          import FILE [NAME]    add a WireGuard .conf or OpenVPN .ovpn (referenced files are inlined)
           check NAME [TARGET]   show or set a connectivity check (host:port or http(s) URL); --clear removes it
           health                run every configured check now (exit 1 if one fails, 4 if a state is unknown)
           version               app and wireguard-tools versions
@@ -59,7 +60,7 @@ enum CLI {
             guard missing.isEmpty else { fputs("wgtoggle profile: \(name) uses unknown tunnels: \(missing.joined(separator: ", "))\n", stderr); return 2 }
             return withLock { profileTransition(name, members: members) }
         case "routes":
-            let rows = listTunnels().map { t in (t, configText(t).map(allowedIPs) ?? []) }
+            let rows = listTunnels().map { t in (t, configText(t).map(tunnelRoutes) ?? []) }
             if rest.contains("--json") {
                 return printJSON(["tunnels": rows.map { ["name": $0.0.name, "up": $0.0.isUp, "allowedIPs": $0.1] }])
             }
@@ -105,6 +106,8 @@ enum CLI {
                 print("\(f.padding(toLength: 24, withPad: " ", startingAt: 0)) \(ns.joined(separator: ", "))")
             }
             return 0
+        case "import":
+            return importConfig(rest)
         case "check":
             guard let name = rest.first, listTunnels().contains(where: { $0.name == name }) else {
                 fputs("wgtoggle check: name a tunnel\n", stderr); return 2
@@ -223,6 +226,55 @@ enum CLI {
         return 3
     }
 
+    /// `import FILE [NAME] [--replace]`: same rules as the app's import, without dialogs. Configs with
+    /// hooks or scripts are refused here (they need the app's review dialog).
+    static func importConfig(_ args: [String]) -> Int32 {
+        let replace = args.contains("--replace")
+        let plain = args.filter { $0 != "--replace" }
+        guard let file = plain.first, let data = FileManager.default.contents(atPath: file), data.count < 256_000 else {
+            fputs("wgtoggle import: FILE missing or too big\n", stderr); return 2
+        }
+        var text = String(decoding: data, as: UTF8.self)
+        let url = URL(fileURLWithPath: file)
+        let name = plain.count > 1 ? plain[1] : url.deletingPathExtension().lastPathComponent
+        guard isValidName(name) else { fputs("wgtoggle import: invalid name \(name) (max 15: letters, digits, _ = + . -)\n", stderr); return 2 }
+        let isOVPN = OpenVPN.isConfig(text)
+        if isOVPN {
+            let r = OpenVPN.inlineFiles(text, baseDir: url.deletingLastPathComponent().path)
+            guard r.missing.isEmpty else { fputs("wgtoggle import: files not found: \(r.missing.joined(separator: ", "))\n", stderr); return 1 }
+            text = r.conf
+        } else if !(text.contains("[Interface]") && text.contains("[Peer]") && !confValues(text, key: "privatekey").isEmpty) {
+            fputs("wgtoggle import: not a WireGuard or OpenVPN client config\n", stderr); return 1
+        }
+        guard rootRunLines(text).isEmpty else {
+            fputs("wgtoggle import: \(name) has hooks/scripts that run as root; import it in the app to review them\n", stderr); return 1
+        }
+        if let t = listTunnels().first(where: { $0.name == name }), !replace || t.isOpenVPN != isOVPN {
+            fputs("wgtoggle import: \(name) already exists\(t.isOpenVPN != isOVPN ? " as another kind of tunnel" : " (use --replace)")\n", stderr); return 1
+        }
+        let brew = FileManager.default.fileExists(atPath: "/opt/homebrew")
+        let dir = isOVPN ? (Helper.isInstalled ? OpenVPN.rootConfigDir : OpenVPN.configDirs[brew ? 0 : 1])
+                         : (Helper.isInstalled ? Helper.configDir : configDirs[brew ? 0 : 1])
+        let dest = "\(dir)/\(name).\(isOVPN ? "ovpn" : "conf")"
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if fm.isWritableFile(atPath: dir) {
+            let tmp = "\(dir)/.\(name).\(UUID().uuidString).tmp"
+            guard fm.createFile(atPath: tmp, contents: Data(text.utf8), attributes: [.posixPermissions: 0o600]), rename(tmp, dest) == 0 else {
+                try? fm.removeItem(atPath: tmp); fputs("wgtoggle import: couldn't write \(dest)\n", stderr); return 1
+            }
+        } else {
+            let tmp = NSTemporaryDirectory() + UUID().uuidString
+            fm.createFile(atPath: tmp, contents: Data(text.utf8), attributes: [.posixPermissions: 0o600])
+            defer { try? fm.removeItem(atPath: tmp) }
+            do { _ = try sudoRoot("/usr/bin/install -m 600 \(shellQuote(tmp)) \(shellQuote(dest))") }
+            catch { fputs("wgtoggle import: \(error.localizedDescription)\n", stderr); return 1 }
+        }
+        Log.info("cli: imported \(name) → \(dest)")
+        print("imported \(name) → \(dest)")
+        return 0
+    }
+
     /// Every JSON document carries a schema version.
     static func printJSON(_ body: [String: Any]) -> Int32 {
         var doc = body
@@ -261,9 +313,20 @@ enum CLI {
             }
             // Same rule as the app: hooks run as root, so they must have been approved.
             if let data = FileManager.default.contents(atPath: t.path),
-               !hookLines(String(decoding: data, as: UTF8.self)).isEmpty, !HookApproval.isApproved(data) {
-                fputs("wgtoggle: \(name) has PostUp/PreUp hooks that aren't approved. Connect it once from the app to review them.\n", stderr)
+               !rootRunLines(String(decoding: data, as: UTF8.self)).isEmpty, !HookApproval.isApproved(data) {
+                fputs("wgtoggle: \(name) has \(t.isOpenVPN ? "up/down scripts" : "PostUp/PreUp hooks") that aren't approved. Connect it once from the app to review them.\n", stderr)
                 rc = 1; continue
+            }
+            if t.isOpenVPN {
+                Log.info("cli: openvpn \(verb) \(name)")
+                do {
+                    if up { print(try OpenVPN.start(t, asRoot: sudoRoot, ask: cliAsker), terminator: ""); print("\(name) connected") }
+                    else { print(OpenVPN.stop(t, asRoot: sudoRoot), terminator: "") }
+                } catch {
+                    fputs("wgtoggle: \(error.localizedDescription)\n", stderr); rc = 1
+                }
+                Helper.invalidateCache()
+                continue
             }
             Log.info("cli: wg-quick \(verb) \(name)")
             let ok: Bool
@@ -277,6 +340,50 @@ enum CLI {
             if !ok { rc = 1; Log.error("cli: wg-quick \(verb) \(name) failed") }
         }
         return rc
+    }
+
+    /// Root shell via sudo in the terminal, under the system-wide lock.
+    static func sudoRoot(_ cmd: String) throws -> String {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock, "/bin/bash", "-c", "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; " + cmd]
+        p.standardOutput = pipe
+        try p.run()
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else {
+            throw NSError(domain: "WGToggle", code: Int(p.terminationStatus), userInfo: [NSLocalizedDescriptionKey: out.isEmpty ? "root command failed" : out])
+        }
+        return out
+    }
+
+    /// OpenVPN logins for the CLI: environment variables (for scripts), else the Keychain (checked by
+    /// OpenVPN.connect), else the terminal. WGTOGGLE_OVPN_USERNAME / _PASSWORD / _OTP / _KEY_PASSPHRASE / _CHALLENGE.
+    static let cliAsker: OVPNAsker = { prompt in
+        let env = ProcessInfo.processInfo.environment
+        func tty(_ label: String, secret: Bool) -> String? {
+            var buf = [CChar](repeating: 0, count: 1024)
+            guard let r = readpassphrase(label, &buf, buf.count, secret ? 0 : RPP_ECHO_ON) else { return nil }
+            return String(cString: r)
+        }
+        switch prompt {
+        case let .login(tunnel, challenge, echo, retry):
+            if !retry, let u = env["WGTOGGLE_OVPN_USERNAME"], let p = env["WGTOGGLE_OVPN_PASSWORD"] {
+                return OVPNAnswer(username: u, password: p, response: env["WGTOGGLE_OVPN_OTP"] ?? "")
+            }
+            if retry && env["WGTOGGLE_OVPN_PASSWORD"] != nil { return nil }   // non-interactive: don't loop on a wrong password
+            guard let u = tty("\(tunnel) username: ", secret: false), let p = tty("\(tunnel) password: ", secret: true) else { return nil }
+            var a = OVPNAnswer(username: u, password: p)
+            if let challenge { guard let r = tty("\(challenge.isEmpty ? "One-time code" : challenge): ", secret: !echo) else { return nil }; a.response = r }
+            return a
+        case let .keyPassphrase(tunnel, retry):
+            if !retry, let k = env["WGTOGGLE_OVPN_KEY_PASSPHRASE"] { return OVPNAnswer(password: k) }
+            if retry && env["WGTOGGLE_OVPN_KEY_PASSPHRASE"] != nil { return nil }
+            return tty("\(tunnel) private key passphrase: ", secret: true).map { OVPNAnswer(password: $0) }
+        case let .dynamicChallenge(_, text, echo):
+            if let c = env["WGTOGGLE_OVPN_CHALLENGE"] { return OVPNAnswer(response: c) }
+            return tty("\(text): ", secret: !echo).map { OVPNAnswer(response: $0) }
+        }
     }
 
     /// Runs Homebrew's wg-quick through sudo in the user's terminal (sudo asks for the password there).

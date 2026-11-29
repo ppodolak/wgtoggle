@@ -165,6 +165,10 @@ extension AppDelegate {
 
     func tunnelTitle(_ t: Tunnel) -> NSAttributedString {
         let s = NSMutableAttributedString(string: t.name, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+        if t.isOpenVPN {
+            s.append(NSAttributedString(string: "  OpenVPN", attributes: [.font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
+                                                                         .foregroundColor: NSColor.tertiaryLabelColor]))
+        }
         if t.state == .unknown {
             s.append(NSAttributedString(string: "\nstatus unknown: config not readable", attributes: [
                 .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.secondaryLabelColor]))
@@ -175,6 +179,7 @@ extension AppDelegate {
         if sharedConfigSuspects.contains(t.name) { parts.append("⚠︎ may be in use on another device, auto-restart paused") }
         else if st.stuck { parts.append("⚠︎ stuck: no replies") }
         if !st.stalePeers.isEmpty { parts.append("⚠︎ peer \(st.stalePeers.joined(separator: ", ")) not responding") }
+        if let o = st.ovpnState, o != "CONNECTED" { parts.append(o.lowercased().replacingOccurrences(of: "_", with: " ") + "…") }
         if let c = st.check { parts.append(c.ok ? "✓ check ok" : "⚠︎ check failed") }
         if let h = st.handshake { parts.append("handshake \(formatAgo(h))") }
         if st.iface != nil { parts.append("↓\(formatBytes(st.rx)) ↑\(formatBytes(st.tx))") }

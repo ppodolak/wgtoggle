@@ -109,7 +109,7 @@ if findBinary("wg-quick") == nil {
     func script(breakCheck: Bool = false) -> String {
         var x = Helper.installer(user: NSUserName(), moveFrom: [T + "/src/a.conf", T + "/src/b.conf"])
         for (a, b) in [("/Library/PrivilegedHelperTools/wgtoggle", T + "/H"), ("/etc/sudoers.d/wgtoggle", T + "/sudoers"),
-                       ("/etc/wireguard", T + "/etcwg"), ("mkdir -p /Library/PrivilegedHelperTools", "mkdir -p " + T),
+                       ("/etc/wireguard", T + "/etcwg"), ("/etc/openvpn", T + "/etcovpn"), ("mkdir -p /Library/PrivilegedHelperTools", "mkdir -p " + T),
                        ("chown -R root:wheel", ": chown"), ("chown root:wheel", ": chown"),
                        ("/var/db/wgtoggle-install.journal", T + "/journal"),
                        ("install -o root -g wheel", "install")] { x = x.replacingOccurrences(of: a, with: b) }
@@ -410,6 +410,8 @@ check(runHelper(["version"]) == 0, "helper version command")
 let metaGrep = Helper.script.split(separator: "\n").first { $0.contains("grep -iE") && $0.contains("AllowedIPs") } ?? ""
 check(!metaGrep.isEmpty && !metaGrep.contains("Key"), "helper meta only selects key-free lines")
 check(Helper.script.contains("[[ -S \"/var/run/wireguard/$i.sock\" ]] || continue"), "helper status skips stale name files")
+
+runOpenVPNTests()
 
 print(failures == 0 ? "\nALL PASSED" : "\n\(failures) FAILED")
 exit(failures == 0 ? 0 : 1)

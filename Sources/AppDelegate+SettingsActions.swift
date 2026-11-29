@@ -36,16 +36,16 @@ extension AppDelegate {
 
     @objc func installToolsAction() { installTools() }
 
-    func installTools() {
+    func installTools(formula: String = "wireguard-tools") {
         guard let brew = findBinary("brew"), !installing else { return }
         installing = true
         installError = nil
-        Log.info("installing wireguard-tools via \(brew)")
+        Log.info("installing \(formula) via \(brew)")
         DispatchQueue.global().async {
             let p = Process()
             let pipe = Pipe()
             p.executableURL = URL(fileURLWithPath: brew)
-            p.arguments = ["install", "wireguard-tools"]
+            p.arguments = ["install", formula]
             p.environment = ProcessInfo.processInfo.environment.merging(
                 ["HOMEBREW_NO_AUTO_UPDATE": "1", "NONINTERACTIVE": "1"]) { $1 }
             p.standardOutput = pipe
@@ -55,14 +55,14 @@ extension AppDelegate {
             p.waitUntilExit()
             DispatchQueue.main.async {
                 self.installing = false
-                if p.terminationStatus != 0 || findBinary("wg-quick") == nil {
+                if p.terminationStatus != 0 || (formula == "openvpn" ? OpenVPN.binary() : findBinary("wg-quick")) == nil {
                     self.installError = out.split(separator: "\n").last.map(String.init) ?? "unknown error"
                     Log.error("brew install failed (exit \(p.terminationStatus))", detail: String(out.suffix(2000)))
-                    Notify.error("Installing wireguard-tools failed", self.installError ?? "")
-                    self.alert("Installing wireguard-tools failed", String(out.suffix(1500)))
+                    Notify.error("Installing \(formula) failed", self.installError ?? "")
+                    self.alert("Installing \(formula) failed", String(out.suffix(1500)))
                 } else {
-                    Log.info("wireguard-tools installed")
-                    Notify.post(title: "wireguard-tools installed", body: "wg-quick is ready.")
+                    Log.info("\(formula) installed")
+                    Notify.post(title: "\(formula) installed", body: "Ready to connect.")
                 }
             }
         }
@@ -81,7 +81,7 @@ extension AppDelegate {
             runTask(what: "uninstall helper", status: "Removing helper…") { try Helper.uninstall(); return "removed" }
             return
         }
-        let movable = listTunnels().filter { !$0.path.hasPrefix(Helper.configDir + "/") }
+        let movable = listTunnels().filter { !$0.path.hasPrefix(Helper.configDir + "/") && !$0.path.hasPrefix(OpenVPN.rootConfigDir + "/") }
         // Every config moved into the root-owned dir must have approved hooks first.
         guard movable.allSatisfy({ ensureHooksApproved($0) }) else { return }
         let a = NSAlert()

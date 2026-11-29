@@ -7,9 +7,9 @@ import ServiceManagement
 extension AppDelegate {
     @objc func importConfig() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.init(filenameExtension: "conf")!]
+        panel.allowedContentTypes = [.init(filenameExtension: "conf")!, .init(filenameExtension: "ovpn")!]
         panel.allowsMultipleSelection = true
-        panel.message = "Select one or more WireGuard .conf files"
+        panel.message = "Select WireGuard .conf or OpenVPN .ovpn files"
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK else { return }
         importFiles(panel.urls)
@@ -17,7 +17,7 @@ extension AppDelegate {
 
     /// Files dropped on the app icon / opened with the app.
     func application(_ sender: NSApplication, open urls: [URL]) {
-        importFiles(urls.filter { $0.pathExtension == "conf" })
+        importFiles(urls.filter { ["conf", "ovpn"].contains($0.pathExtension.lowercased()) })
     }
 
     func importFiles(_ urls: [URL]) {
@@ -29,7 +29,8 @@ extension AppDelegate {
                 continue
             }
             Log.info("import: \(url.path)")
-            addTunnel(suggestedName: url.deletingPathExtension().lastPathComponent, contents: text)
+            addTunnel(suggestedName: url.deletingPathExtension().lastPathComponent, contents: text,
+                      baseDir: url.deletingLastPathComponent().path)
         }
     }
 
@@ -49,7 +50,7 @@ extension AppDelegate {
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
         tv.isAutomaticTextReplacementEnabled = false
-        if let clip = NSPasteboard.general.string(forType: .string), clip.contains("[Interface]") { tv.string = clip }
+        if let clip = NSPasteboard.general.string(forType: .string), clip.contains("[Interface]") || OpenVPN.isConfig(clip) { tv.string = clip }
         box.addSubview(nameField)
         box.addSubview(scroll)
         a.accessoryView = box
@@ -62,16 +63,30 @@ extension AppDelegate {
         addTunnel(suggestedName: nameField.stringValue, contents: tv.string)
     }
 
-    func addTunnel(suggestedName: String, contents original: String, editing: Bool = false) {
+    /// `baseDir`: folder the config came from (import), used to inline files an OpenVPN config refers to.
+    func addTunnel(suggestedName: String, contents original: String, editing: Bool = false, baseDir: String? = nil) {
         var contents = original
-        guard contents.contains("[Interface]"), contents.contains("[Peer]"),
-              !confValues(contents, key: "privatekey").isEmpty else {
-            Log.warn("add: '\(suggestedName)' rejected — not a WireGuard client config")
-            alert("Not a WireGuard config", "\"\(suggestedName)\" needs [Interface] with a PrivateKey and a [Peer] section.")
-            return
+        let isOVPN = OpenVPN.isConfig(contents)
+        if isOVPN {
+            if let baseDir {
+                let r = OpenVPN.inlineFiles(contents, baseDir: baseDir)
+                guard r.missing.isEmpty else {
+                    alert("Files missing for \(suggestedName)", "This OpenVPN config refers to files that weren't found next to it:\n\n" + r.missing.joined(separator: "\n"))
+                    return
+                }
+                contents = r.conf
+            }
+        } else {
+            guard contents.contains("[Interface]"), contents.contains("[Peer]"),
+                  !confValues(contents, key: "privatekey").isEmpty else {
+                Log.warn("add: '\(suggestedName)' rejected: not a WireGuard or OpenVPN client config")
+                alert("Not a VPN config", "\"\(suggestedName)\" is neither a WireGuard config ([Interface] with a PrivateKey and a [Peer]) nor an OpenVPN client config (remote …).")
+                return
+            }
         }
         var name = suggestedName.trimmingCharacters(in: .whitespaces)
-        if !isValidName(name) {
+        // One name, one tunnel: a WireGuard and an OpenVPN config can't share a name.
+        while !isValidName(name) || listTunnels().contains(where: { $0.name == name && $0.isOpenVPN != isOVPN }) {
             guard let n = askName(for: name) else { return }
             name = n
         }
@@ -79,9 +94,9 @@ extension AppDelegate {
         if !editing, let t = listTunnels().first(where: { $0.name == name }), !confirm("Replace existing \(name)?\n\(t.path)") { return }
 
         // Global DNS breaks other tunnels and normal internet DNS: offer split DNS instead.
-        let hadHooks = !hookLines(contents).isEmpty
+        let hadHooks = !rootRunLines(contents).isEmpty
         var generatedHooks = false
-        if let plan = SplitDNS.plan(contents) {
+        if !isOVPN, let plan = SplitDNS.plan(contents) {
             switch askSplitDNS(name: name, plan: plan) {
             case .convert:
                 contents = SplitDNS.convert(contents, plan: plan)
@@ -102,7 +117,7 @@ extension AppDelegate {
 
         // Hooks run as root: approve at import time so connecting later doesn't surprise the user.
         let data = Data(contents.utf8)
-        let hooks = hookLines(contents)
+        let hooks = rootRunLines(contents)
         if !hooks.isEmpty {
             // Hooks we just generated from the DNS line were already shown in the split-DNS dialog.
             if !(generatedHooks && !hadHooks) {
@@ -111,8 +126,17 @@ extension AppDelegate {
             HookApproval.approve(data)
         }
 
-        let dir = preferredConfigDir
-        let dest = "\(dir)/\(name).conf"
+        let dir = isOVPN ? (Helper.isInstalled ? OpenVPN.rootConfigDir
+                                               : FileManager.default.fileExists(atPath: "/opt/homebrew") ? OpenVPN.configDirs[0] : OpenVPN.configDirs[1])
+                         : preferredConfigDir
+        let dest = "\(dir)/\(name).\(isOVPN ? "ovpn" : "conf")"
+        if isOVPN && OpenVPN.binary() == nil {
+            Log.info("add: openvpn not installed, installing")
+            installTools(formula: "openvpn")
+        }
+        if isOVPN && OpenVPN.hasOwnUpDown(contents) {
+            Log.info("add: \(name) has its own up/down scripts; WGToggle's pushed-DNS handling is off for it")
+        }
         let fm = FileManager.default
         try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         if fm.isWritableFile(atPath: dir) {
@@ -143,7 +167,8 @@ extension AppDelegate {
         guard confirm("Delete tunnel \(t.name)?\n\(path)", button: "Delete") else { return }
         Log.info("remove: \(t.name) (\(path))")
         var cmd = ""
-        if t.isUp { cmd = wgQuick("down", path) + "; " }
+        if t.isUp && t.isOpenVPN { _ = OpenVPN.stop(t.name) }
+        if t.isUp && !t.isOpenVPN { cmd = wgQuick("down", path) + "; " }
         if t.isUp || (try? FileManager.default.removeItem(atPath: path)) == nil {
             run(cmd + "rm -f \(shellQuote(path))", what: "remove \(t.name)")
         }

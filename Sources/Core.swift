@@ -99,6 +99,10 @@ var preferredConfigDir: String {
 struct Tunnel {
     let name: String
     let path: String
+    /// OpenVPN configs: *.ovpn, or anything in an OpenVPN config folder.
+    var isOpenVPN: Bool {
+        path.hasSuffix(".ovpn") || OpenVPN.configDirs.contains((path as NSString).deletingLastPathComponent)
+    }
     /// wg-quick leaves <name>.name behind if wireguard-go dies, so the name file alone isn't proof.
     /// Up = name file exists AND the tunnel's interface is really there.
     var isUp: Bool { state == .up }
@@ -107,6 +111,7 @@ struct Tunnel {
 
     var state: State {
         if demoMode { return Demo.up.contains(name) ? .up : .down }
+        if isOpenVPN { return OpenVPN.isRunning(name) ? .up : .down }   // the daemon's pid file is per tunnel
         guard FileManager.default.fileExists(atPath: "\(runDir)/\(name).name") else { return .down }
         // Passwordless mode: the helper reads wg-quick's runtime file, i.e. the tunnel's real interface.
         if Helper.isInstalled {
@@ -133,18 +138,24 @@ struct Tunnel {
     }
 }
 
+/// Networks a config sends into the tunnel: AllowedIPs (WireGuard) or route directives (OpenVPN).
+func tunnelRoutes(_ conf: String) -> [String] { OpenVPN.isConfig(conf) ? OpenVPN.routes(conf) : allowedIPs(conf) }
+
+/// Lines that run programs as root: PostUp & co. (WireGuard) or up/down/plugin & co. (OpenVPN).
+func rootRunLines(_ conf: String) -> [String] { OpenVPN.isConfig(conf) ? OpenVPN.scriptLines(conf) : hookLines(conf) }
+
 /// Problems a config would cause next to the others: overlapping routes, invalid entries,
 /// default routes, and split-DNS domains another tunnel also manages.
 func conflicts(name: String, conf: String, others: [(name: String, conf: String)]) -> [String] {
     var out: [String] = []
-    let routes = allowedIPs(conf)
+    let routes = tunnelRoutes(conf)
     for r in routes {
         guard let c = parseCIDR(r) else { out.append("\(name): \(r) is not a valid network, wg-quick will reject it"); continue }
         if c.bits == 0 { out.append("\(name): \(r) sends ALL \(c.bytes.count == 4 ? "IPv4" : "IPv6") traffic through it") }
     }
     let domains = resolverDomains(conf)
     for o in others {
-        for a in routes { for b in allowedIPs(o.conf) where cidrOverlap(a, b) { out.append("\(name): \(a) overlaps \(o.name): \(b)") } }
+        for a in routes { for b in tunnelRoutes(o.conf) where cidrOverlap(a, b) { out.append("\(name): \(a) overlaps \(o.name): \(b)") } }
         for d in domains.intersection(resolverDomains(o.conf)).sorted() {
             // Both use WGToggle's shared split-DNS hooks: they coordinate, nothing to warn about.
             let shared = "\(SplitDNS.markerDir)/\(d)."
@@ -204,11 +215,13 @@ func listTunnels() -> [Tunnel] {
     if demoMode { return Demo.tunnels }
     var seen = Set<String>()
     var result: [Tunnel] = []
-    let order = Helper.isInstalled ? [Helper.configDir] + configDirs.filter { $0 != Helper.configDir } : configDirs
-    for dir in order {
+    let wg = Helper.isInstalled ? [Helper.configDir] + configDirs.filter { $0 != Helper.configDir } : configDirs
+    let ovpn = Helper.isInstalled ? [OpenVPN.rootConfigDir] + OpenVPN.configDirs.filter { $0 != OpenVPN.rootConfigDir } : OpenVPN.configDirs
+    for dir in wg + ovpn {
         guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
-        for f in files.sorted() where f.hasSuffix(".conf") {
-            let name = String(f.dropLast(5))
+        let isOVPNDir = ovpn.contains(dir)
+        for f in files.sorted() where f.hasSuffix(".conf") || (isOVPNDir && f.hasSuffix(".ovpn")) {
+            let name = String(f.prefix(upTo: f.lastIndex(of: ".")!))
             // Skip names wg-quick would reject anyway; also keeps odd filenames out of shell commands.
             guard isValidName(name) else { continue }
             if seen.insert(name).inserted { result.append(Tunnel(name: name, path: "\(dir)/\(f)")) }

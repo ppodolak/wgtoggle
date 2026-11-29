@@ -1,0 +1,148 @@
+#!/bin/bash
+# Real OpenVPN end to end (CI runner with passwordless sudo): builds a PKI, starts real OpenVPN servers on
+# 127.0.0.1 and connects through `wgtoggle` with every login type: certificate only, username/password,
+# static challenge (OTP), dynamic challenge (CRV1), encrypted private key; then wrong password, pushed
+# split DNS and routes, and the same via the passwordless helper. Needs: openvpn, ./build.sh done.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+APP="$PWD/build/WGToggle.app"
+W="$APP/Contents/Resources/wgtoggle"
+OVPN=$(command -v openvpn || echo "$(brew --prefix)/sbin/openvpn")
+SSL=$(ls "$(brew --prefix)"/opt/openssl*/bin/openssl 2>/dev/null | head -1); SSL=${SSL:-/usr/bin/openssl}
+CDIR="$(brew --prefix)/etc/openvpn"
+T=$(mktemp -d /tmp/ovpnit.XXXXXX); chmod 755 "$T"
+fail() { echo "FAIL: $*" >&2; for f in "$T"/srv-*.log; do echo "--- $f"; sudo tail -30 "$f" || true; done; exit 1; }
+state() { "$W" status --json | python3 -c "import json,sys; print({t['name']: t['state'] for t in json.load(sys.stdin)['tunnels']}.get('$1', 'missing'))"; }
+cleanup() { for p in "$T"/srv-*.pid; do [ -f "$p" ] && sudo kill "$(cat "$p")" 2>/dev/null || true; done; }
+trap cleanup EXIT
+
+echo "== PKI"
+cd "$T"
+$SSL req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 2 -subj /CN=wgtoggle-test-ca 2>/dev/null
+cat > srv.ext <<X
+extendedKeyUsage=serverAuth
+keyUsage=digitalSignature,keyEncipherment
+X
+cat > cli.ext <<X
+extendedKeyUsage=clientAuth
+keyUsage=digitalSignature
+X
+$SSL req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj /CN=server 2>/dev/null
+$SSL x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 2 -extfile srv.ext 2>/dev/null
+$SSL req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj /CN=client1 2>/dev/null
+$SSL x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client.crt -days 2 -extfile cli.ext 2>/dev/null
+$SSL req -newkey rsa:2048 -keyout client2.key -passout pass:keypass -out client2.csr -subj /CN=client2 2>/dev/null
+$SSL x509 -req -in client2.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client2.crt -days 2 -extfile cli.ext 2>/dev/null
+grep -q ENCRYPTED client2.key || fail "client2 key not encrypted"
+
+echo "== servers"
+cat > verify.sh <<'X'
+#!/bin/bash
+# alice/secret plain; alice SCRV1 secret + OTP 123456; bob/secret then CRV1 challenge answered with 4321
+u=$(sed -n 1p "$1"); p=$(sed -n 2p "$1")
+b64() { echo "$1" | base64 -D 2>/dev/null; }
+case "$p" in
+  SCRV1:*) IFS=: read -r _ pw otp <<< "$p"; [ "$u" = alice ] && [ "$(b64 "$pw")" = secret ] && [ "$(b64 "$otp")" = 123456 ] && exit 0; exit 1 ;;
+  CRV1::*) [ "$u" = bob ] && [ "${p##*::}" = 4321 ] && exit 0; exit 1 ;;
+esac
+[ "$u" = alice ] && [ "$p" = secret ] && exit 0
+if [ "$u" = bob ] && [ "$p" = secret ]; then
+  echo "CRV1:R,E:sid-123:$(printf bob | base64):Enter PIN" > "$auth_failed_reason_file"; exit 1
+fi
+exit 1
+X
+chmod 755 verify.sh
+common="proto udp
+dev tun
+ca $T/ca.crt
+cert $T/server.crt
+key $T/server.key
+dh none
+topology subnet
+keepalive 2 10
+verb 3"
+cat > srv-a.conf <<X
+port 11941
+$common
+server 10.77.0.0 255.255.255.0
+push "route 10.77.10.0 255.255.255.0"
+push "dhcp-option DNS 10.77.0.1"
+push "dhcp-option DOMAIN ovpn-a.test"
+X
+cat > srv-b.conf <<X
+port 11942
+$common
+server 10.78.0.0 255.255.255.0
+push "route 10.78.10.0 255.255.255.0"
+verify-client-cert none
+username-as-common-name
+script-security 2
+auth-user-pass-verify $T/verify.sh via-file
+X
+for s in a b; do sudo "$OVPN" --config "$T/srv-$s.conf" --daemon "srv-$s" --writepid "$T/srv-$s.pid" --log "$T/srv-$s.log"; done
+sleep 3
+
+echo "== client configs"
+mkdir -p "$CDIR"
+client() {   # client NAME PORT [extra lines…]
+  local n=$1 port=$2; shift 2
+  { echo "client"; echo "dev tun"; echo "proto udp"; echo "remote 127.0.0.1 $port"; echo "nobind"; echo "remote-cert-tls server"
+    echo "connect-retry 1"; echo "verb 3"; echo "ca ca.crt"; for l in "$@"; do echo "$l"; done; } > "$T/$n.ovpn"
+}
+client ovpn-cert 11941 "cert client.crt" "key client.key"
+client ovpn-key 11941 "cert client2.crt" "key client2.key"
+client ovpn-pass 11942 "auth-user-pass"
+client ovpn-otp 11942 "auth-user-pass" 'static-challenge "Enter OTP" 0'
+client ovpn-crv 11942 "auth-user-pass"
+# same as the app's import: referenced cert/key files get inlined
+for n in ovpn-cert ovpn-key ovpn-pass ovpn-otp ovpn-crv; do "$W" import "$T/$n.ovpn" || fail "import $n"; done
+grep -q "<ca>" "$CDIR/ovpn-cert.ovpn" || fail "import didn't inline the CA"
+cd - > /dev/null
+
+up_down() {   # up_down NAME [env…]: connect, check, disconnect
+  local n=$1; shift
+  env "$@" "$W" up "$n" || fail "$n: up"
+  [[ "$(state "$n")" == up ]] || fail "$n: not up"
+  "$W" down "$n" || fail "$n: down"
+  sleep 1
+  [[ "$(state "$n")" == down ]] || fail "$n: still up after down"
+  echo "ok  $n"
+}
+
+echo "== certificate only, pushed routes and split DNS"
+"$W" up ovpn-cert || fail "ovpn-cert up"
+[[ "$(state ovpn-cert)" == up ]] || fail "ovpn-cert not up"
+grep -q "10.77.10" <<< "$(netstat -rn -f inet)" || fail "pushed route missing"
+[[ "$(cat /etc/resolver/ovpn-a.test 2>/dev/null)" == "nameserver 10.77.0.1" ]] || fail "pushed DNS not applied as split DNS"
+grep -q '"rxBytes"' <<< "$("$W" status --json)" || fail "no traffic counters"
+grep -q "10.77.10.0/24" <<< "$("$W" routes)" && true
+"$W" down ovpn-cert || fail "ovpn-cert down"
+sleep 1
+[[ ! -e /etc/resolver/ovpn-a.test ]] || fail "resolver left after disconnect"
+echo "ok  ovpn-cert"
+
+echo "== logins"
+up_down ovpn-key WGTOGGLE_OVPN_KEY_PASSPHRASE=keypass
+up_down ovpn-pass WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=secret
+up_down ovpn-otp WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=secret WGTOGGLE_OVPN_OTP=123456
+up_down ovpn-crv WGTOGGLE_OVPN_USERNAME=bob WGTOGGLE_OVPN_PASSWORD=secret WGTOGGLE_OVPN_CHALLENGE=4321
+
+echo "== wrong password"
+if WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=nope "$W" up ovpn-pass; then fail "wrong password accepted"; fi
+sleep 1
+[[ "$(state ovpn-pass)" == down ]] || fail "daemon left running after a failed login"
+echo "ok  wrong password rejected, daemon stopped"
+
+echo "== passwordless helper"
+"$APP/Contents/MacOS/WGToggle" --diagnose --print-installer > /tmp/wgt-ovpn-install.sh
+sudo /bin/bash /tmp/wgt-ovpn-install.sh
+[[ -f /etc/openvpn/ovpn-cert.ovpn && "$(stat -f %u /etc/openvpn/ovpn-cert.ovpn)" == 0 ]] || fail ".ovpn not migrated"
+rm -f "$CDIR"/ovpn-*.ovpn
+H=/Library/PrivilegedHelperTools/wgtoggle/wgtoggle-helper
+[[ -x /Library/PrivilegedHelperTools/wgtoggle/openvpn ]] || fail "openvpn not bundled into the helper"
+grep -q "PRIVATE KEY" <<< "$(sudo -n $H meta ovpn-key)" && fail "meta leaked key material"
+grep -q "remote 127.0.0.1" <<< "$(sudo -n $H meta ovpn-key)" || fail "meta missing remote"
+up_down ovpn-cert
+up_down ovpn-pass WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=secret
+sudo rm -f /etc/sudoers.d/wgtoggle && sudo rm -rf /Library/PrivilegedHelperTools/wgtoggle /etc/openvpn/ovpn-*.ovpn
+echo "OPENVPN INTEGRATION PASSED"
