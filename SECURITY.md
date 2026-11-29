@@ -1,6 +1,6 @@
 # Security policy
 
-WGToggle runs `wg-quick` as root, and passwordless mode installs a sudo rule, so security reports are taken seriously.
+WGToggle brings tunnels up as root, and passwordless mode installs a sudo rule, so security reports are taken seriously.
 
 ## Reporting a vulnerability
 
@@ -27,14 +27,14 @@ How the app protects against these, and what it can't protect against, is descri
 
 ## Threat model
 
-**What WGToggle protects:** your WireGuard private keys, and root on your Mac. It runs `wg-quick` as root and, in passwordless mode, installs a sudo rule.
+**What WGToggle protects:** your WireGuard private keys, and root on your Mac. It configures tunnels as root and, in passwordless mode, installs a sudo rule.
 
 **Trust boundary: your macOS user account.** Anything running as you can already read your files, change Homebrew, change `WGToggle.app` itself, and wait for your next password prompt. WGToggle can't defend against that, and doesn't claim to. It does make sure that such code can't get root *without* you: no prompt is skipped, and nothing it can change is ever run as root without your password.
 
 | Asset / path | How it's protected |
 |---|---|
 | Root via passwordless mode | sudo allows exactly one root-owned script; it accepts only `up`/`down`/`meta`/`status`/`dns-repair`/`version`, validates names, and only runs root-owned configs in `/etc/wireguard` |
-| Root via the tools wg-quick runs | system directories first in `PATH`; root-owned copies of `wg-quick`, `wg`, `wireguard-go`, `bash` and its libraries (passwordless mode or **Use Root-Owned wg-quick**) |
+| Root via the tools it runs | system directories first in `PATH`; only system tools plus root-owned copies of WGToggle's core, `wireguard-go` and `openvpn` (passwordless mode or **Use Root-Owned VPN Tools**) |
 | OpenVPN logins | asked over the management socket (root-owned folder, socket handed only to you and restricted to your user); passwords only in your login Keychain, OTP codes never stored |
 | OpenVPN scripts (`up`, `plugin`, …) | shown and approved per config hash, like WireGuard hooks; WGToggle's own DNS script is root-owned |
 | Root via config hooks (`PostUp`…) | shown and approved per config hash before they run; configs in `/etc/wireguard` are root-owned |
@@ -44,6 +44,6 @@ How the app protects against these, and what it can't protect against, is descri
 | Broken installs | root-owned journal, crash-safe backups (copied, verified, then published), rollback or completion on the next run |
 
 **Known limits:**
-- **Dependency provenance.** The root-owned tool copies come from your Homebrew install at the time you install them. WGToggle can't independently verify those files, because anything running as you could also alter Homebrew or WGToggle. Install passwordless mode right after `brew install`/`brew upgrade wireguard-tools` from a trusted network.
+- **Dependency provenance.** The root-owned tool copies come from your Homebrew install at the time you install them. WGToggle can't independently verify those files, because anything running as you could also alter Homebrew or WGToggle. Install passwordless mode right after `brew install`/`brew upgrade wireguard-go` from a trusted network.
 - **Not notarized.** Releases are ad-hoc signed. Each release has a SHA-256 file and a GitHub build provenance attestation (`gh attestation verify WGToggle-x.y.z.dmg --repo ppodolak/wgtoggle`), which ties the DMG to the public CI run that built it.
 - **Hook approvals live in your user's preferences.** Code running as you can pre-approve hooks; this only matters for configs your user can write (not for root-owned ones in passwordless mode).

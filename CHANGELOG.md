@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed
+- **No more wg-quick or `wg`.** WGToggle now brings WireGuard tunnels up itself and only needs `wireguard-go`: config over its UAPI socket, addresses, MTU (auto = default interface − 80), routes, full tunnels (`0.0.0.0/0`, `::/0`) with direct routes to the servers that follow network changes, `Table = off`, global `DNS =` with restore, and `PreUp`/`PostUp`/`PreDown`/`PostDown` with `%i`/`%I`. Tunnels started by older versions can still be turned off. The Homebrew cask now depends on `wireguard-go` instead of `wireguard-tools`.
+- Passwordless helper v11: no root copies of bash, wg-quick or wg anymore.
+
+### Added
+- **Kill switch** per tunnel (pf): while a protected tunnel is down, its networks are blocked instead of leaking to the local network.
+- **Multi-hop**: route a tunnel's server through another tunnel.
+- **Private keys in the Keychain** (optional): configs keep a marker instead of the key.
+- **Siri and Shortcuts** actions, and `wgtoggle://` links (up, down, toggle, profile, up-all, down-all).
+- `wgtoggle genkey` and `wgtoggle pubkey`.
+
 ## 1.15.0 - 2026-11-29
 
 ### Added

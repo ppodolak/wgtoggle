@@ -147,7 +147,7 @@ jobs:
           SHA=$(cut -d' ' -f1 "WGToggle-$VERSION.dmg.sha256")
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/ppodolak/homebrew-tap.git" tap
           cd tap
-          sed -i -E "s/^  version \".*\"/  version \"$VERSION\"/; s/^  sha256 \".*\"/  sha256 \"$SHA\"/" Casks/wgtoggle.rb
+          sed -i -E "s/^  version \".*\"/  version \"$VERSION\"/; s/^  sha256 \".*\"/  sha256 \"$SHA\"/; s/depends_on formula: \"wireguard-tools\"/depends_on formula: \"wireguard-go\"/" Casks/wgtoggle.rb
           if git diff --quiet; then echo "cask already at $VERSION"; exit 0; fi
           git -c user.name="Paweł Podolak" -c user.email="ppodolak@users.noreply.github.com" commit -am "wgtoggle $VERSION"
           git push origin HEAD

@@ -55,7 +55,7 @@ brew install --cask ppodolak/tap/wgtoggle
 - Add tunnels: import several `.conf` files at once, paste a config from your VPN portal, or drag files onto the app icon.
 - Conflict checks: warns before saving a config whose `AllowedIPs` overlap another tunnel, that routes `0.0.0.0/0`, or that sets a global `DNS =`.
 - Hook approval: shows `PostUp`/`PreUp`/… commands and asks you before they run as root (see [Security](#security)).
-- Self-installing: runs `brew install wireguard-tools` in the background if `wg-quick` is missing.
+- No wg-quick: WGToggle brings tunnels up itself (addresses, MTU, routes, full tunnels, hooks, DNS) and only needs `wireguard-go`, which it installs with Homebrew in the background if it's missing.
 - Live progress: the menu bar icon pulses and steps through outline → half → filled while a tunnel connects or disconnects, and the menu shows *Connecting wg-dev…*.
 - Notifications: a banner on connect, on disconnect (including changes made in a terminal) and on errors. Click an error to open the Log Explorer. Can be turned off in the menu.
 - Log Explorer: a native window with search, Info/Warn/Error filters, a tunnel filter, live updates, a detail pane, and copy/export/clear (**⌘L**).
@@ -82,7 +82,7 @@ With [Homebrew](https://brew.sh):
 brew install --cask ppodolak/tap/wgtoggle
 ```
 
-This also installs `wireguard-tools`. Update with `brew upgrade --cask wgtoggle`.
+This also installs `wireguard-go`. Update with `brew upgrade --cask wgtoggle`.
 
 Or manually:
 
@@ -90,7 +90,7 @@ Or manually:
 2. Launch it. A shield appears in the menu bar. The app has no Dock icon.
 3. *(Optional)* Turn on **Launch at Login** from the menu.
 
-> **Requirements:** macOS 13 or later and [Homebrew](https://brew.sh). `wireguard-tools` is installed automatically if it's missing.
+> **Requirements:** macOS 13 or later and [Homebrew](https://brew.sh). `wireguard-go` is installed automatically if it's missing.
 
 > **Gatekeeper:** the app is ad-hoc signed, not notarized. The first time, right-click the app and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/WGToggle.app`.
 
@@ -119,7 +119,7 @@ Click the shield in the menu bar:
 | **Quit** `⌘Q` | Quit the app. Tunnels stay up. |
 
 - Configs live in **`/opt/homebrew/etc/wireguard/`** on Apple Silicon or `/usr/local/etc/wireguard/` on Intel. `/etc/wireguard/` is read too.
-- The tunnel name is the file name. wg-quick only accepts names of up to **15 characters** (`A–Z a–z 0–9 _ = + . -`). When importing, you'll be asked to rename anything longer.
+- The tunnel name is the file name. Names can be up to **15 characters** (`A–Z a–z 0–9 _ = + . -`). When importing, you'll be asked to rename anything longer.
 - Connecting or disconnecting shows the standard macOS admin password dialog unless passwordless mode is on.
 - `WGToggle.app/Contents/MacOS/WGToggle --diagnose` prints each tunnel's state, interface, IP, traffic and health. Handy for bug reports; no keys are printed.
 
@@ -131,7 +131,7 @@ The official WireGuard app for macOS is great when you need one tunnel at a time
 |---|---|---|
 | Several tunnels up at the same time | Yes | One at a time |
 | OpenVPN next to WireGuard | Yes | No (separate app) |
-| Uses your existing `wg-quick` configs, including `PostUp`/`PostDown` hooks | Yes | Imports configs, no hooks |
+| Uses your existing wg-quick style configs, including `PostUp`/`PostDown` hooks | Yes | Imports configs, no hooks |
 | Split DNS per domain (`/etc/resolver`) | Yes, can convert on import | No |
 | Overlap and DNS conflict warnings | Yes | No |
 | Stuck tunnel detection | Yes | No |
@@ -188,7 +188,7 @@ Several tunnels work side by side when they meet these conditions:
 
 1. **They are split tunnels.** `AllowedIPs` lists only the internal networks, never `0.0.0.0/0`.
 2. **Their `AllowedIPs` don't overlap** with each other or with your local network.
-3. **No tunnel sets a global `DNS =`.** On macOS, wg-quick then sends every DNS lookup to that server. Use per-domain DNS instead:
+3. **No tunnel sets a global `DNS =`.** On macOS that sends every DNS lookup to that server. Use per-domain DNS instead:
 
    ```ini
    [Interface]
@@ -223,7 +223,7 @@ wgtoggle dns repair            # clean up resolvers left by a crashed tunnel or 
 wgtoggle import office.ovpn    # add a WireGuard .conf or OpenVPN .ovpn (refuses configs with scripts)
 wgtoggle check dev 10.8.0.1:22  # connectivity check for a tunnel (host:port or http(s) URL)
 wgtoggle health                # run all checks now (exit 1 if one fails)
-wgtoggle version               # app, wireguard-tools and helper versions
+wgtoggle version               # app, wireguard-go and helper versions
 wgtoggle diagnose              # status plus settings, no keys printed
 ```
 
@@ -243,7 +243,7 @@ It shares settings with the app. Connecting asks for your password in the termin
 
 Menu → **Log Explorer…** (⌘L) opens a native window:
 
-- **Search** across messages and the full wg-quick output
+- **Search** across messages and the full command output
 - **Level toggles** for Info, Warn and Error, each with a count
 - **Tunnel filter**: show only the entries that mention `wg-dev`, `wg-prod`, …
 - **Live** updates every second while new entries arrive (can be paused)
@@ -256,14 +256,14 @@ Menu → **Log Explorer…** (⌘L) opens a native window:
 | `~/Library/Logs/WGToggle/wgtoggle.log` | **Log Explorer**, or `tail -f ~/Library/Logs/WGToggle/wgtoggle.log` |
 | Unified log | `log stream --predicate 'subsystem == "local.wgtoggle"' --info` or Console.app |
 
-What gets logged: app start and quit, tunnel up/down (including changes made outside the app), the output of every `wg-quick` call, imports, removals, hook approvals or rejections, and Homebrew installs.
+What gets logged: app start and quit, tunnel up/down (including changes made outside the app), the output of every up/down, imports, removals, hook approvals or rejections, and Homebrew installs.
 The log file is `0600` (readable only by you) and rotates at 1 MB, keeping one backup (`wgtoggle.log.1`).
 **Config contents, private keys and preshared keys are never logged.**
 
 ```
 2026-11-26T22:12:01.204Z INFO  WGToggle 1.3.0 started; tunnels: wg-dev, wg-prod
-2026-11-26T20:47:02.511Z INFO  wg-quick up: wg-dev
-2026-11-26T20:47:04.020Z INFO  wg-quick up ok
+2026-11-26T20:47:02.511Z INFO  up: wg-dev
+2026-11-26T20:47:04.020Z INFO  wg-dev is now UP
 [#] wireguard-go utun
 ...
 2026-11-26T20:47:05.190Z INFO  wg-dev is now UP
@@ -273,14 +273,14 @@ The log file is `0600` (readable only by you) and rotates at 1 MB, keeping one b
 
 **Settings → Passwordless Mode** asks for your password once and then lets you connect and disconnect without it.
 
-Homebrew's `wg-quick`, `wg`, `wireguard-go` and `bash` are writable by your user, so letting sudo run them without a password would give root to anything running as you. Passwordless mode avoids that:
+Homebrew's `wireguard-go` (and `openvpn`) are writable by your user, and so is the app, so letting sudo run them without a password would give root to anything running as you. Passwordless mode avoids that:
 
-- Root-owned copies of those four tools, plus the libraries bash needs, go into `/Library/PrivilegedHelperTools/wgtoggle/`.
+- Root-owned copies of WGToggle's WireGuard core, `wireguard-go` and `openvpn` (with its libraries) go into `/Library/PrivilegedHelperTools/wgtoggle/`.
 - `/etc/sudoers.d/wgtoggle` allows exactly one command without a password: the helper script in that folder.
 - The helper only accepts `up NAME`, `down NAME` and `status`, checks the name, and only runs configs in `/etc/wireguard/` that are owned by root and not writable by anyone else.
 - Your configs are moved into `/etc/wireguard/`. Adding, editing or removing a tunnel still asks for your password.
 
-When a WGToggle update ships a newer helper, you get a notification at launch (click it to update) and **Settings** shows **Update Passwordless Helper…** (one password prompt). Use it too after `brew upgrade wireguard-tools` to pick up the new tool versions.
+When a WGToggle update ships a newer helper, you get a notification at launch (click it to update) and **Settings** shows **Update Passwordless Helper…** (one password prompt). Use it too after `brew upgrade wireguard-go` to pick up the new tool versions.
 
 The helper also lets the app check root-owned configs for conflicts: `meta NAME` returns only the `Address`, `AllowedIPs`, `DNS` and hook lines, never keys. Turning it off removes the helper and the sudoers rule; configs stay in `/etc/wireguard/`.
 
@@ -290,13 +290,13 @@ WGToggle starts commands as root, so it's built with a few safeguards: hook comm
 
 ### Threat model
 
-A config is a secret (it holds your private key), and it's also code (wg-quick runs its hooks as **root**). The main danger is **something running as your user getting root** through a tunnel config.
+A config is a secret (it holds your private key), and it's also code (its hooks run as **root**). The main danger is **something running as your user getting root** through a tunnel config.
 
 ### Remaining risks (by design)
 
 - **The approved-hash list is stored in the app's user defaults**, which your user can edit. Malware already running as you could pre-approve its own hooks. Hook approval stops casual tampering and mistakes. It can't stop a determined attacker that already runs as your user, and nothing that relies on an admin prompt can.
-- **By default, the admin prompt runs Homebrew's `wg-quick`**, which your user can modify, so malware running as you could swap it and wait for your next password prompt. That's the same as typing `sudo wg-quick` yourself. **Settings → Use Root-Owned wg-quick** (or passwordless mode) removes this: the app and the CLI then use root-owned copies, also when they still ask for the password.
-- **Root commands never look up programs in Homebrew's folders first**: system directories come first in `PATH`, and `wg-quick` is started by absolute path with its own bash.
+- **By default, the admin prompt runs the app's own binary and Homebrew's `wireguard-go`**, which your user can modify, so malware running as you could swap them and wait for your next password prompt. That's the same as typing `sudo` yourself. **Settings → Use Root-Owned VPN Tools** (or passwordless mode) removes this: the app and the CLI then use root-owned copies, also when they still ask for the password.
+- **Root commands never look up programs in Homebrew's folders first**: system directories come first in `PATH`, and the WireGuard core and `wireguard-go` are started by absolute path.
 - **Helper installation is a transaction** with a root-owned journal: if any step fails, or the install is killed or loses power, the previous helper, sudo rule and configs are restored (or removed on a first install) by this or the next run.
 - **Keys are stripped from logs**: `PrivateKey`/`PresharedKey` values become `<redacted>`, and any other WireGuard key is shortened to its first 4 characters.
 - **Command output is private in the system log** (it shows as `<private>` in Console) and only kept in full in `~/Library/Logs/WGToggle/wgtoggle.log`, which only you can read.
@@ -391,7 +391,7 @@ Ideas being considered, roughly in order. Suggestions welcome in [issues](https:
 - [x] Route and conflict view on the command line (`wgtoggle routes`, `wgtoggle conflicts`)
 - [x] Network Inspector: routes, DNS and conflicts in the app
 - [x] Two tunnels sharing a split-DNS domain (marker-based hooks)
-- [x] Root-owned tool copies without passwordless mode (**Settings → Use Root-Owned wg-quick**)
+- [x] Root-owned tool copies without passwordless mode (**Settings → Use Root-Owned VPN Tools**)
 - [x] Per-peer health for configs with several peers (passwordless mode)
 - [x] IPv6 overlap and `::/0` checks
 - [ ] Profiles by Wi-Fi network

@@ -22,7 +22,7 @@ Security problems: please don't open a public issue, see [SECURITY.md](SECURITY.
 
 ## Development
 
-Requirements: macOS 13+, Xcode Command Line Tools (`xcode-select --install`), Homebrew with `wireguard-tools`.
+Requirements: macOS 13+, Xcode Command Line Tools (`xcode-select --install`), Homebrew with `wireguard-go` (and `openvpn` for the OpenVPN tests).
 
 ```bash
 git clone https://github.com/ppodolak/wgtoggle.git
