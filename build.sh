@@ -6,11 +6,39 @@ cd "$(dirname "$0")"
 APP=build/WGToggle.app
 rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
+# App Intents (Shortcuts/Siri) need Xcode's metadata processor to be discoverable. With full Xcode (CI) the
+# compiler also extracts constant values for it; with only the Command Line Tools the intents compile but
+# Shortcuts won't list them. REQUIRE_APP_INTENTS=1 (CI) makes a missing processor an error.
+AIP=$(xcrun --find appintentsmetadataprocessor 2>/dev/null || true)
+CONSTS=()
+if [ -n "$AIP" ]; then
+  mkdir -p build/intents
+  printf '%s' '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","EntityStringQuery","EnumerableEntityQuery","EntityPropertyQuery"]' > build/intents/protocols.json
+  CONSTS=(-emit-const-values-path build/intents/WGToggle.swiftconstvalues -Xfrontend -const-gather-protocols-file -Xfrontend build/intents/protocols.json)
+elif [ "${REQUIRE_APP_INTENTS:-}" = 1 ]; then
+  echo "appintentsmetadataprocessor not found (needs Xcode)" >&2; exit 1
+fi
+
 for arch in arm64 x86_64; do
-  swiftc -O -target $arch-apple-macos13 -o build/WGToggle-$arch Sources/*.swift
+  extra=()
+  [ "$arch" = arm64 ] && extra=("${CONSTS[@]+"${CONSTS[@]}"}")
+  swiftc -O -wmo -module-name WGToggle -target $arch-apple-macos13 "${extra[@]+"${extra[@]}"}" -o build/WGToggle-$arch Sources/*.swift
 done
 lipo -create build/WGToggle-arm64 build/WGToggle-x86_64 -output "$APP/Contents/MacOS/WGToggle"
 rm build/WGToggle-*
+
+if [ -n "$AIP" ]; then
+  ls "$PWD"/Sources/*.swift > build/intents/sources.txt
+  echo "$PWD/build/intents/WGToggle.swiftconstvalues" > build/intents/consts.txt
+  "$AIP" --toolchain-dir "$(dirname "$(dirname "$(dirname "$(xcrun --find swiftc)")")")" \
+    --module-name WGToggle --sdk-root "$(xcrun --show-sdk-path)" \
+    --xcode-version "$(xcodebuild -version | awk '/Build version/ {print $3}')" \
+    --platform-family macOS --deployment-target 13.0 --target-triple arm64-apple-macos13.0 \
+    --source-file-list build/intents/sources.txt --swift-const-vals-list build/intents/consts.txt \
+    --output "$APP/Contents/Resources" --no-app-shortcuts-localization --deployment-aware-processing
+  [ -d "$APP/Contents/Resources/Metadata.appintents" ] || { echo "App Intents metadata missing" >&2; [ "${REQUIRE_APP_INTENTS:-}" != 1 ]; }
+  rm -rf build/intents
+fi
 
 cp Resources/Info.plist "$APP/Contents/"
 # `wgtoggle` command line wrapper (Homebrew links it into bin/)

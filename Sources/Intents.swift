@@ -78,7 +78,7 @@ struct ConnectTunnelIntent: AppIntent {
         let t = try findTunnel(tunnel.id)
         try appDelegate().setState([t], up: true)
         let ok = await waitUntil { t.isUp }
-        return .result(dialog: ok ? "\(tunnel.id) is connected." : "\(tunnel.id) isn't connected yet.")
+        return .result(dialog: IntentDialog(stringLiteral: ok ? "\(tunnel.id) is connected." : "\(tunnel.id) isn't connected yet."))
     }
 }
 
@@ -92,7 +92,7 @@ struct DisconnectTunnelIntent: AppIntent {
         let t = try findTunnel(tunnel.id)
         try appDelegate().setState([t], up: false)
         let ok = await waitUntil { !t.isUp }
-        return .result(dialog: ok ? "\(tunnel.id) is disconnected." : "\(tunnel.id) is still disconnecting.")
+        return .result(dialog: IntentDialog(stringLiteral: ok ? "\(tunnel.id) is disconnected." : "\(tunnel.id) is still disconnecting."))
     }
 }
 
@@ -107,7 +107,7 @@ struct ToggleTunnelIntent: AppIntent {
         try appDelegate().setState([t], up: goingUp)
         let ok = await waitUntil { t.isUp == goingUp }
         let state = ok ? (goingUp ? "connected" : "disconnected") : (goingUp ? "still connecting" : "still disconnecting")
-        return .result(dialog: "\(tunnel.id) is \(state).")
+        return .result(dialog: IntentDialog(stringLiteral: "\(tunnel.id) is \(state)."))
     }
 }
 
@@ -118,7 +118,7 @@ struct IsTunnelConnectedIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
         let up = try findTunnel(tunnel.id).isUp
-        return .result(value: up, dialog: "\(tunnel.id) is \(up ? "connected" : "not connected").")
+        return .result(value: up, dialog: IntentDialog(stringLiteral: "\(tunnel.id) is \(up ? "connected" : "not connected")."))
     }
 }
 
@@ -131,7 +131,7 @@ struct ActivateProfileIntent: AppIntent {
         let item = NSMenuItem()
         item.representedObject = profile.id
         try appDelegate().activateProfile(item)
-        return .result(dialog: "Switching to \(profile.id).")
+        return .result(dialog: IntentDialog(stringLiteral: "Switching to \(profile.id)."))
     }
 }
 
