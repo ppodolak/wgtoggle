@@ -229,6 +229,8 @@ enum WGCore {
         for _ in 0..<50 { if let i = iface(name) { ifname = i; break }; Thread.sleep(forTimeInterval: 0.1) }
         guard let i = ifname else { throw wgErr("wireguard-go didn't create an interface") }
         try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: nameFile)
+        // wg-quick's runtime file too: split-DNS hooks already written into configs check it.
+        FileManager.default.createFile(atPath: "\(sockDir)/\(name).name", contents: Data((i + "\n").utf8))
         print("[+] Interface for \(name) is \(i)")
         var state = State(iface: i, routes: [], endpointRoutes: [], gateway4: nil, gateway6: nil, full4: false, full6: false,
                           preDown: cfg.preDown, postDown: cfg.postDown, dnsServices: [:], monitorPID: nil)
@@ -353,6 +355,7 @@ enum WGCore {
         for _ in 0..<30 where (try? run(["/sbin/ifconfig", s.iface], allowFail: false)) != nil { Thread.sleep(forTimeInterval: 0.1) }
         try? FileManager.default.removeItem(atPath: "\(runDir)/\(name).name")
         try? FileManager.default.removeItem(atPath: "\(runDir)/\(name).state")
+        try? FileManager.default.removeItem(atPath: "\(sockDir)/\(name).name")
         hooks(s.postDown, iface: s.iface, name: name)
     }
 

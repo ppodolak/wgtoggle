@@ -57,6 +57,37 @@ CI_IF=$(route -n get 10.99.1.1 | awk '/interface:/ {print $2}')
 "$W" hop hopb --clear
 rm -f "$CONF_DIR/hopb.conf"
 
+echo "== split DNS: two tunnels share a domain (hooks written for wg-quick still work)"
+D=wgtoggle-ci.test
+for n in 1 2; do
+  cat > "$CONF_DIR/sd$n.conf" <<'CONF'
+[Interface]
+PrivateKey = KEY
+Address = 10.96.N.2/32
+PostUp = mkdir -p /etc/resolver /var/db/wgtoggle-dns && if [ -e /etc/resolver/DOM ] && ! ls /var/db/wgtoggle-dns/DOM.if.* >/dev/null 2>&1; then cp -p /etc/resolver/DOM /var/db/wgtoggle-dns/DOM.orig; fi
+PostUp = printf 'nameserver 10.96.N.53\n' > '/var/db/wgtoggle-dns/DOM.if.%i@%I' && cp '/var/db/wgtoggle-dns/DOM.if.%i@%I' /etc/resolver/DOM
+PostDown = rm -f '/var/db/wgtoggle-dns/DOM.if.%i@%I'
+PostDown = for m in $(ls -t /var/db/wgtoggle-dns/DOM.if.* 2>/dev/null); do if { x="utun${m##*.if.utun}"; i="${x%%@*}"; n="${x#*@}"; [ -S "/var/run/wireguard/$i.sock" ] && { [ "$x" = "$i" ] || [ "$(cat "/var/run/wireguard/$n.name" 2>/dev/null)" = "$i" ]; }; }; then cp "$m" /etc/resolver/DOM; exit 0; fi; rm -f "$m"; done; if [ -e /var/db/wgtoggle-dns/DOM.orig ]; then mv /var/db/wgtoggle-dns/DOM.orig /etc/resolver/DOM; else rm -f /etc/resolver/DOM; fi
+
+[Peer]
+PublicKey = PUB
+Endpoint = 127.0.0.1:5183N
+AllowedIPs = 10.96.N.0/24
+CONF
+  sed -i '' "s|KEY|$("$W" genkey)|; s|PUB|$("$W" genkey | "$W" pubkey)|; s|DOM|$D|g; s|\.N\.|.$n.|g; s|5183N|5183$n|" "$CONF_DIR/sd$n.conf"
+  chmod 600 "$CONF_DIR/sd$n.conf"
+  defaults write local.wgtoggle approvedHookHashes -array-add "$(shasum -a 256 "$CONF_DIR/sd$n.conf" | cut -c1-64)"
+done
+"$W" up sd1; sleep 1; "$W" up sd2
+grep -q 10.96.2.53 /etc/resolver/$D || fail "resolver should be the newest tunnel's"
+"$W" dns repair > /dev/null
+grep -q 10.96.2.53 /etc/resolver/$D || fail "dns repair dropped a live tunnel's resolver"
+"$W" down sd2
+grep -q 10.96.1.53 /etc/resolver/$D || fail "after sd2 goes down, sd1 (still up) must keep the domain: $(cat /etc/resolver/$D 2>&1)"
+"$W" down sd1
+[[ ! -e /etc/resolver/$D ]] || fail "resolver left behind after both tunnels went down"
+rm -f "$CONF_DIR"/sd1.conf "$CONF_DIR"/sd2.conf
+
 echo "== private keys in the Keychain"
 "$W" keys on
 grep -qi "^PrivateKey" "$CONF_DIR/ci.conf" && fail "key still in the config file"
