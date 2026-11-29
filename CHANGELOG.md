@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.16.0 - 2026-11-29
+
 ### Changed
 - **No more wg-quick or `wg`.** WGToggle now brings WireGuard tunnels up itself and only needs `wireguard-go`: config over its UAPI socket, addresses, MTU (auto = default interface − 80), routes, full tunnels (`0.0.0.0/0`, `::/0`) with direct routes to the servers that follow network changes, `Table = off`, global `DNS =` with restore, and `PreUp`/`PostUp`/`PreDown`/`PostDown` with `%i`/`%I`. Tunnels started by older versions can still be turned off. The Homebrew cask now depends on `wireguard-go` instead of `wireguard-tools`.
 - Passwordless helper v11: no root copies of bash, wg-quick or wg anymore.
