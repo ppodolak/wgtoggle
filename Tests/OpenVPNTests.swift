@@ -157,6 +157,7 @@ func runOpenVPNTests() {
         let name = "wgreauth\(Int.random(in: 100...999))"
         check(OpenVPN.connect(name, ask: { _ in nil }, timeout: 5, socket: srv.path) == .connected, "connect before re-authentication")
         OVPNSession.reauthAsker.clear()   // nobody to ask yet
+        OVPNSession.pidLookup = { _ in 4242 }
         let s = OVPNSession.existing(srv.path)!
         let held = OVPNSession.tryLock(name)
         check(held == nil, "the session holds the per-user lock (other WGToggle processes use the broker)")
@@ -164,7 +165,7 @@ func runOpenVPNTests() {
         check(q == OpenVPN.Status(state: "CONNECTED", localIP: "10.77.0.2", rx: 5, tx: 7, since: Date(timeIntervalSince1970: 1700000000)),
               "status skips late acknowledgements of earlier commands (\(String(describing: q)))")
         // the login question was consumed by the status query: it must be kept until someone can answer it
-        check(FileManager.default.fileExists(atPath: OVPNSession.pendingPath(name)), "unanswered re-login request kept pending")
+        check(OVPNSession.hasPending(name), "unanswered re-login request kept pending")
         // another process asks the holder over the broker
         let r = OVPNBroker.request(name, "query")
         check(r?.hasPrefix("OK {") == true && OVPNBroker.request(name, "ping") == "OK", "broker answers other processes (\(r ?? "nil"))")
@@ -177,7 +178,7 @@ func runOpenVPNTests() {
         _ = s.status()
         check(asked.get() != nil && Date().timeIntervalSince(t0) < 1, "status isn't held up by an open login dialog")
         Thread.sleep(forTimeInterval: 1.8)
-        check(srv.received.contains("password \"Auth\" \"again\"") && !FileManager.default.fileExists(atPath: OVPNSession.pendingPath(name)),
+        check(srv.received.contains("password \"Auth\" \"again\"") && !OVPNSession.hasPending(name),
               "pending re-authentication answered once someone could ask")
         s.close()
         check(OVPNSession.tryLock(name).map { fd -> Bool in flock(fd, LOCK_UN); close(fd); return true } == true, "closing releases the lock")
@@ -215,14 +216,41 @@ func runOpenVPNTests() {
     }
 
     print("openvpn: daemon identity rule")
-    let w = Date()
-    check(OpenVPN.isOurDaemon(comm: "openvpn", path: "/opt/homebrew/Cellar/openvpn/2.6.12/sbin/openvpn", uid: 0, started: w.addingTimeInterval(-0.2), pidWritten: w, dropsPrivileges: false), "our daemon")
-    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: "/opt/homebrew/Cellar/openvpn/2.6.12/sbin/openvpn", uid: 0, started: w.addingTimeInterval(1.5), pidWritten: w, dropsPrivileges: false),
+    let w = Date(), cellar = "/opt/homebrew/Cellar/openvpn/2.6.12/sbin/openvpn"
+    check(OpenVPN.isOurDaemon(comm: "openvpn", path: cellar, started: w.addingTimeInterval(-0.2), pidWritten: w, pidFileByRoot: true), "our daemon")
+    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: cellar, started: w.addingTimeInterval(1.5), pidWritten: w, pidFileByRoot: true),
           "a process started after the PID file was written (reused PID, or a fast restart's stale file) isn't ours")
-    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: "/tmp/openvpn", uid: 0, started: w, pidWritten: w, dropsPrivileges: false), "an openvpn from an unexpected path isn't ours")
-    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: "/usr/local/sbin/openvpn", uid: 501, started: w, pidWritten: w, dropsPrivileges: false)
-          && OpenVPN.isOurDaemon(comm: "openvpn", path: "/usr/local/sbin/openvpn", uid: 65534, started: w, pidWritten: w, dropsPrivileges: true),
-          "owner must be root unless the config drops privileges")
+    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: "/tmp/openvpn", started: w, pidWritten: w, pidFileByRoot: true), "an openvpn from an unexpected path isn't ours")
+    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: cellar, started: w, pidWritten: w, pidFileByRoot: false), "a PID file root didn't write proves nothing")
+    check(OpenVPN.isExpectedBinary("/usr/local/bin/openvpn") || !FileManager.default.fileExists(atPath: "/usr/local/bin/openvpn"), "bin/ installs accepted")
+
+    print("openvpn: pending questions, connect lock, cancellation")
+    do {
+        let n = "wgpend\(Int.random(in: 1000...9999))"
+        OVPNSession.appendPending(n, pid: 111, ">PASSWORD:Need 'Auth' username/password")
+        check(OVPNSession.takePending(n, pid: 222) == nil && !OVPNSession.hasPending(n), "a question from an earlier daemon is dropped, not replayed")
+        OVPNSession.appendPending(n, pid: 222, "first"); OVPNSession.appendPending(n, pid: 222, "second")
+        check(OVPNSession.takePending(n, pid: 222) == "first" && OVPNSession.takePending(n, pid: 222) == "second" && OVPNSession.takePending(n, pid: 222) == nil,
+              "pending questions come out in order")
+        let g = DispatchGroup()
+        for i in 0..<20 { DispatchQueue.global().async(group: g) { OVPNSession.appendPending(n, pid: 222, "q\(i)") } }
+        g.wait()
+        var got = 0
+        while OVPNSession.takePending(n, pid: 222) != nil { got += 1 }
+        check(got == 20, "concurrent appends aren't lost (\(got)/20)")
+        let fd = OVPNSession.takeConnectLock(n)
+        check(fd != nil && OVPNSession.connectInProgress(n) && OpenVPN.query(n, socket: "/") == nil, "while a connect runs, status polls keep off the session")
+        fd.map(OVPNSession.releaseConnectLock)
+        check(!OVPNSession.connectInProgress(n), "connect lock released")
+        var login = OVPNLogin(name: n, account: "tunnel-" + n)
+        let askedFlag = LockedBox<Bool>()
+        let r = login.handle(">PASSWORD:Need 'Auth' username/password", send: { _ in true }, ask: { _ in askedFlag.set(true); return OVPNAnswer() }, isCancelled: { true })
+        check(r == .cancelled && askedFlag.get() == nil, "no login dialog once the connect is being stopped")
+        try? FileManager.default.removeItem(atPath: OVPNSession.pendingPath(n))
+        try? FileManager.default.removeItem(atPath: OVPNSession.connectLockPath(n))
+    }
+    check(Credentials.account(forConfig: "client\nremote v 1\n<pkcs12>\nAAAA\n</pkcs12>\n") != Credentials.account(forConfig: "client\nremote v 1\n<pkcs12>\nBBBB\n</pkcs12>\n"),
+          "pkcs12 client identity is part of the login identity")
 
     print("openvpn: pushed DNS script")
     let base = NSTemporaryDirectory() + "ovpndns-\(UUID().uuidString.prefix(6))"

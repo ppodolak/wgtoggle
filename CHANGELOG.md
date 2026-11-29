@@ -21,6 +21,9 @@
 - OpenVPN: replies are matched to the command that was sent, so a late acknowledgement can't be taken for status data; closing the connection waits for any conversation in progress.
 - OpenVPN: a daemon is recognised only if it's `openvpn` from the helper or Homebrew, owned by root (unless the config drops privileges), and started before its PID file was written.
 - OpenVPN: if the daemon can't be stopped after a failed or cancelled login, both problems are reported.
+- OpenVPN: a connect holds a per-user lock from before the daemon starts until the login is done, so the app's status poll can't take over a login started from the CLI; deleting a tunnel while it connects no longer risks a hang; login questions from an earlier daemon are never replayed to a new one; one failed re-login no longer counts against later ones.
+- OpenVPN: daemons that drop privileges (`user nobody`) are recognised again (ownership is proven by the root-written PID file), and state checks no longer read configs.
+- OpenVPN logins: removing a tunnel also removes logins saved by 1.17 unless another tunnel uses them; `<pkcs12>` configs get their own login.
 - OpenVPN logins in the Keychain: moving them to a new account never deletes the old entry unless the new one was saved and read back; saving updates in place. The account now also covers the CA, the client certificate and the server verification options, and `# wgtoggle-login: LABEL` keeps two accounts on one server apart.
 
 ### Changed

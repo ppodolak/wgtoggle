@@ -229,38 +229,32 @@ enum OpenVPN {
     static func isExpectedBinary(_ path: String) -> Bool {
         let p = (path as NSString).resolvingSymlinksInPath
         return p == "\(Helper.dir)/openvpn" || ["/opt/homebrew/Cellar/openvpn/", "/usr/local/Cellar/openvpn/"].contains { p.hasPrefix($0) }
-            || ["/opt/homebrew/sbin/openvpn", "/usr/local/sbin/openvpn"].contains(p)
+            || ["/opt/homebrew/sbin/openvpn", "/usr/local/sbin/openvpn", "/opt/homebrew/bin/openvpn", "/usr/local/bin/openvpn"].contains(p)
     }
 
-    /// The identity rule (pure, tested): openvpn from an expected path, owned by root unless the config drops
-    /// privileges (`user`), started no later than a second after its PID file was written (openvpn writes it
-    /// itself right after starting; a reused PID belongs to a process that started later).
-    static func isOurDaemon(comm: String, path: String?, uid: uid_t, started: Date, pidWritten: Date, dropsPrivileges: Bool) -> Bool {
-        guard comm == "openvpn", let path, isExpectedBinary(path), uid == 0 || dropsPrivileges else { return false }
+    /// The identity rule (pure, tested): openvpn from an expected path; the PID file was written by root (it lives
+    /// in a root-owned folder and openvpn writes it before dropping privileges with `user`, so the daemon itself
+    /// may run as any user); and the process started no later than a second after the file was written (a
+    /// reused PID belongs to a process that started later).
+    static func isOurDaemon(comm: String, path: String?, started: Date, pidWritten: Date, pidFileByRoot: Bool) -> Bool {
+        guard comm == "openvpn", let path, isExpectedBinary(path), pidFileByRoot else { return false }
         return started <= pidWritten.addingTimeInterval(1)
     }
 
     /// PID of the openvpn daemon WGToggle started for this tunnel, or nil. A PID file alone isn't proof: macOS
-    /// reuses PIDs, so the process itself is checked (name, executable, owner, start time).
+    /// reuses PIDs, so the process itself is checked (name, executable, start time). Cheap: no config reads.
     static func daemonPID(_ name: String) -> pid_t? {
         let path = pidPath(name)
         guard let s = try? String(contentsOfFile: path, encoding: .utf8),
               let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1,
-              let written = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let written = attrs[.modificationDate] as? Date,
+              let dirOwner = (try? FileManager.default.attributesOfItem(atPath: runDir))?[.ownerAccountID] as? NSNumber,
               let p = processInfo(pid) else { return nil }
+        let byRoot = (attrs[.ownerAccountID] as? NSNumber)?.intValue == 0 && dirOwner.intValue == 0
         var buf = [CChar](repeating: 0, count: 4096)
         let exe = proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : nil
-        let uid = processUID(pid) ?? 0
-        let drops = uid != 0 && (listTunnels().first { $0.name == name && $0.isOpenVPN }.flatMap(configText).map { c in
-            directives(c).contains { $0[0] == "user" } } ?? false)
-        return isOurDaemon(comm: p.comm, path: exe, uid: uid, started: p.started, pidWritten: written, dropsPrivileges: drops) ? pid : nil
-    }
-
-    static func processUID(_ pid: pid_t) -> uid_t? {
-        var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
-        return info.kp_eproc.e_ucred.cr_uid
+        return isOurDaemon(comm: p.comm, path: exe, started: p.started, pidWritten: written, pidFileByRoot: byRoot) ? pid : nil
     }
 
     static func isRunning(_ name: String) -> Bool { daemonPID(name) != nil }
@@ -278,7 +272,7 @@ enum OpenVPN {
     /// nil while a login is in progress.
     static func query(_ name: String, timeout: TimeInterval = 3, socket: String? = nil) -> Status? {
         let path = socket ?? socketPath(name)
-        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        guard FileManager.default.fileExists(atPath: path), !OVPNSession.connectInProgress(name) else { return nil }
         if let s = OVPNSession.open(name, path: path, wait: 0) { return s.status() }
         guard let reply = OVPNBroker.request(name, "query"), reply.hasPrefix("OK "),
               let st = try? JSONDecoder().decode(Status.self, from: Data(reply.dropFirst(3).utf8)) else { return nil }
@@ -527,17 +521,91 @@ final class OVPNSession: @unchecked Sendable {
     nonisolated(unsafe) private static var all: [String: OVPNSession] = [:]   // by socket path; guarded by registry
     /// Answers logins when a server re-authenticates a running tunnel (the app puts its dialogs here).
     static let reauthAsker = LockedBox<OVPNAsker>()
+    /// The running daemon's PID for a tunnel (tests replace it: their fake servers have no daemon).
+    nonisolated(unsafe) static var pidLookup: @Sendable (String) -> pid_t? = { OpenVPN.daemonPID($0) }
     /// Per-user coordination files (0700): NAME.lock, NAME.broker, NAME.pending.
     static let userDir = NSHomeDirectory() + "/Library/Caches/WGToggle/ovpn"
     static func lockPath(_ name: String) -> String { "\(userDir)/\(name).lock" }
     static func brokerPath(_ name: String) -> String { "\(userDir)/\(name).broker" }
     static func pendingPath(_ name: String) -> String { "\(userDir)/\(name).pending" }
+    static func connectLockPath(_ name: String) -> String { "\(userDir)/\(name).connect" }
+
+    /// Held by whoever is bringing the tunnel up, from before the daemon starts until the login is done, so no
+    /// other WGToggle process (or the app's status poll) takes the management session in the meantime.
+    static func takeConnectLock(_ name: String, wait: TimeInterval = 5) -> Int32? {
+        try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = Darwin.open(connectLockPath(name), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        let deadline = Date().addingTimeInterval(wait)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if Date() >= deadline { Darwin.close(fd); return nil }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return fd
+    }
+    static func releaseConnectLock(_ fd: Int32) { flock(fd, LOCK_UN); Darwin.close(fd) }
+
+    static func connectInProgress(_ name: String) -> Bool {
+        guard FileManager.default.fileExists(atPath: connectLockPath(name)) else { return false }
+        guard let fd = takeConnectLock(name, wait: 0) else { return true }
+        releaseConnectLock(fd)
+        return false
+    }
+
+    /// The pending file holds login questions as "PID<TAB>line", PID being the daemon that asked. All access
+    /// goes through flock on the file itself (other WGToggle processes append and take too).
+    static func withPending<T>(_ name: String, _ body: (Int32) -> T) -> T? {
+        try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = Darwin.open(pendingPath(name), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { return nil }
+        defer { flock(fd, LOCK_UN) }
+        return body(fd)
+    }
+
+    static func readAll(_ fd: Int32) -> String {
+        lseek(fd, 0, SEEK_SET)
+        var data = Data(), buf = [UInt8](repeating: 0, count: 4096)
+        while true { let n = read(fd, &buf, buf.count); if n <= 0 { break }; data.append(contentsOf: buf[0..<n]) }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func appendPending(_ name: String, pid: pid_t, _ line: String) {
+        _ = withPending(name) { fd in
+            lseek(fd, 0, SEEK_END)
+            let b = Array("\(pid)\t\(line)\n".utf8)
+            _ = b.withUnsafeBytes { write(fd, $0.baseAddress, b.count) }
+        }
+    }
+
+    /// Next question from the daemon running now (lines from an earlier daemon are dropped).
+    static func takePending(_ name: String, pid: pid_t?) -> String? {
+        withPending(name) { fd -> String? in
+            var lines = readAll(fd).split(separator: "\n").map(String.init)
+            var found: String?
+            while !lines.isEmpty && found == nil {
+                let l = lines.removeFirst()
+                let parts = l.split(separator: "\t", maxSplits: 1).map(String.init)
+                if parts.count == 2, let p = pid, parts[0] == String(p) { found = parts[1] }
+            }
+            ftruncate(fd, 0); lseek(fd, 0, SEEK_SET)
+            let rest = Array(lines.map { $0 + "\n" }.joined().utf8)
+            _ = rest.withUnsafeBytes { write(fd, $0.baseAddress, rest.count) }
+            return found
+        } ?? nil
+    }
+
+    static func hasPending(_ name: String) -> Bool {
+        ((try? FileManager.default.attributesOfItem(atPath: pendingPath(name)))?[.size] as? NSNumber)?.intValue ?? 0 > 0
+    }
+
+    static func clearPending(_ name: String) { _ = withPending(name) { fd in ftruncate(fd, 0) } }
 
     let name: String, path: String
     private let client: ManagementClient
     private let lock = NSLock()             // the management conversation and the socket's lifetime
     private var login: OVPNLogin            // first connect; guarded by lock
-    private var reauthLogin: OVPNLogin      // re-authentication; only touched by the (single) auth task
     private let lockFD: Int32
     private var brokerFD: Int32 = -1        // guarded by registry
     private var cancelled = false, loggingIn = false, authBusy = false, isClosed = false   // guarded by registry
@@ -545,7 +613,6 @@ final class OVPNSession: @unchecked Sendable {
     private init(name: String, path: String, client: ManagementClient, lockFD: Int32) {
         self.name = name; self.path = path; self.client = client; self.lockFD = lockFD
         login = OVPNLogin(name: name, account: "")
-        reauthLogin = OVPNLogin(name: name, account: "")
     }
 
     /// Takes the per-user lock for this tunnel without waiting; the open descriptor, or nil if another process
@@ -565,6 +632,7 @@ final class OVPNSession: @unchecked Sendable {
         if let s = existing(path) { return s }
         let deadline = Date().addingTimeInterval(wait)
         while true {
+            if let s = existing(path) { return s }   // another thread of this process may have opened it meanwhile
             if let fd = tryLock(name) {
                 var c = ManagementClient(path: path, timeout: 3)
                 while c == nil && Date() < deadline { Thread.sleep(forTimeInterval: 0.2); c = ManagementClient(path: path, timeout: 3) }
@@ -575,7 +643,7 @@ final class OVPNSession: @unchecked Sendable {
                 all[path] = s
                 registry.unlock()
                 s.startBroker()
-                if let ask = reauthAsker.get(), FileManager.default.fileExists(atPath: pendingPath(name)) { s.startAuthTask(ask) }
+                if let ask = reauthAsker.get(), hasPending(name), !connectInProgress(name) { s.startAuthTask(ask) }
                 return s
             }
             // Another process has it. A holder whose daemon went away lets go when asked.
@@ -636,10 +704,11 @@ final class OVPNSession: @unchecked Sendable {
         flock(lockFD, LOCK_UN); Darwin.close(lockFD)
     }
 
-    /// SIGTERM over the management connection; a login in progress sends it itself once cancelled.
+    /// SIGTERM over the management connection. Waits for a conversation in progress (a status query takes
+    /// seconds at most; a login gives up within a second once cancelled) rather than skipping the request.
     func requestStop() {
         cancel()
-        _ = with(wait: false) { m, _ in m.command("signal SIGTERM", multiline: false, accept: { $0.contains("signal") }) }
+        _ = with(wait: !Thread.isMainThread) { m, _ in m.command("signal SIGTERM", multiline: false, accept: { $0.contains("signal") }) }
     }
 
     /// State and counters over this session; nil while it's busy (a login) or if the reply isn't valid.
@@ -672,49 +741,42 @@ final class OVPNSession: @unchecked Sendable {
     }
 
     /// A notification on an established tunnel. A start hold is released; a login question is saved in the
-    /// pending file (so it's never lost, even if this process can't ask the user) and answered by the auth task.
+    /// pending file, tagged with the daemon's PID (so it's never lost, even if this process can't ask the user,
+    /// and never replayed to a later daemon), and answered by the auth task.
     private func notification(_ line: String, _ m: ManagementClient) {
         if line.hasPrefix(">HOLD:") { _ = m.send("hold release"); return }
-        guard line.hasPrefix(">PASSWORD:") else { return }
+        guard line.hasPrefix(">PASSWORD:"), let pid = Self.pidLookup(name) else { return }
         Log.info("\(name): OpenVPN asks to log in again")
-        if let h = FileHandle(forWritingAtPath: Self.pendingPath(name)) ?? {
-            FileManager.default.createFile(atPath: Self.pendingPath(name), contents: nil, attributes: [.posixPermissions: 0o600])
-            return FileHandle(forWritingAtPath: Self.pendingPath(name))
-        }() {
-            h.seekToEndOfFile(); h.write(Data((line + "\n").utf8)); try? h.close()
-        }
+        Self.appendPending(name, pid: pid, line)
         if let ask = Self.reauthAsker.get() { startAuthTask(ask) }
     }
 
-    private func takePending() -> String? {
-        let p = Self.pendingPath(name)
-        guard let text = try? String(contentsOfFile: p, encoding: .utf8) else { return nil }
-        var lines = text.split(separator: "\n").map(String.init)
-        guard !lines.isEmpty else { unlink(p); return nil }
-        let first = lines.removeFirst()
-        if lines.isEmpty { unlink(p) } else { try? (lines.joined(separator: "\n") + "\n").write(toFile: p, atomically: true, encoding: .utf8) }
-        return first
-    }
-
     /// Answers pending login questions in the background: the dialog doesn't hold the management connection,
-    /// only each answer sent does.
+    /// only each answer sent does. Each run starts with fresh failure counts (one bad attempt hours ago mustn't
+    /// count against today's), and it checks for questions that arrived while it was finishing before going idle.
     func startAuthTask(_ ask: @escaping OVPNAsker) {
         Self.registry.lock()
         if authBusy || isClosed { Self.registry.unlock(); return }
         authBusy = true
         Self.registry.unlock()
         DispatchQueue.global(qos: .userInitiated).async {
-            defer { Self.registry.lock(); self.authBusy = false; Self.registry.unlock() }
             let send: (String) -> Bool = { l in self.lock.lock(); defer { self.lock.unlock() }; return self.client.send(l) }
-            while let line = self.takePending() {
-                if self.reauthLogin.account.isEmpty { self.reauthLogin = OVPNLogin(name: self.name, account: Credentials.account(tunnelNamed: self.name)) }
-                switch self.reauthLogin.handle(line, send: send, ask: ask) {
-                case .authFailed?, .cancelled?:
-                    Log.warn("\(self.name): re-authentication failed, stopping the tunnel")
-                    _ = send("signal SIGTERM")
-                    return
-                default: break
+            var login = OVPNLogin(name: self.name, account: Credentials.account(tunnelNamed: self.name))
+            while true {
+                while let line = Self.takePending(self.name, pid: Self.pidLookup(self.name)) {
+                    switch login.handle(line, send: send, ask: ask, isCancelled: { self.isCancelled }) {
+                    case .authFailed?, .cancelled?:
+                        Log.warn("\(self.name): re-authentication failed, stopping the tunnel")
+                        Self.clearPending(self.name)
+                        _ = send("signal SIGTERM")
+                        Self.registry.lock(); self.authBusy = false; Self.registry.unlock()
+                        return
+                    default: break
+                    }
                 }
+                Self.registry.lock()
+                if !Self.hasPending(self.name) || self.isClosed { self.authBusy = false; Self.registry.unlock(); return }
+                Self.registry.unlock()
             }
         }
     }
@@ -848,7 +910,7 @@ extension OpenVPN {
                     if m.closed { return .failed("openvpn closed the management connection") }
                     continue
                 }
-                guard let r = login.handle(line, send: { m.send($0) }, ask: ask) else { continue }
+                guard let r = login.handle(line, send: { m.send($0) }, ask: ask, isCancelled: { s.isCancelled }) else { continue }
                 if r == .connected { _ = m.send("state off") } else { _ = m.send("signal SIGTERM") }
                 return r
             }
@@ -865,14 +927,18 @@ struct OVPNLogin {
     var askedFor: TimeInterval = 0   // time spent waiting for the user
     var pendingCRV1: (echo: Bool, state: String, user: String, text: String)?
 
+    var isCancelled = false          // set from the caller on each line
+
     private mutating func asking(_ ask: OVPNAsker, _ p: OVPNPrompt) -> OVPNAnswer? {
+        if isCancelled { return nil }   // never open a dialog for a connect that's being stopped
         let t = Date()
         defer { askedFor -= t.timeIntervalSinceNow }
         return ask(p)
     }
 
     /// One management line; nil = keep going.
-    mutating func handle(_ line: String, send: (String) -> Bool, ask: OVPNAsker) -> OVPNResult? {
+    mutating func handle(_ line: String, send: (String) -> Bool, ask: OVPNAsker, isCancelled: () -> Bool = { false }) -> OVPNResult? {
+        self.isCancelled = isCancelled()
         if line.hasPrefix(">HOLD:") { _ = send("hold release"); return nil }
         if line.hasPrefix(">STATE:") {
             let f = line.dropFirst(7).split(separator: ",", omittingEmptySubsequences: false)
@@ -947,7 +1013,7 @@ enum Credentials {
         let keys: Set<String> = ["remote", "port", "proto", "verify-x509-name", "remote-cert-tls", "verify-hash", "peer-fingerprint"]
         var parts = OpenVPN.directives(conf).filter { keys.contains($0[0]) }.map { $0.joined(separator: " ").lowercased() }
         let blocks = OpenVPN.inlineBlocks(conf)
-        for tag in ["ca", "cert", "peer-fingerprint"] {
+        for tag in ["ca", "cert", "pkcs12", "peer-fingerprint"] {
             if let b = blocks[tag] { parts.append("\(tag)-block " + sha256(Data(b.filter { !$0.isWhitespace }.utf8))) }
         }
         for line in conf.split(whereSeparator: \.isNewline) {
@@ -987,7 +1053,9 @@ enum Credentials {
                 if f.count == 2, f.allSatisfy({ $0.range(of: "^[a-z]+-[0-9a-f]{32}$", options: .regularExpression) != nil }) { pair = (f[0], f[1]) }
             }
             if pair == nil, let meta = configText(t) { pair = (v1Account(forConfig: meta), v1Account(forConfig: meta)) }   // older helper
-        } else if let c = configText(t) {
+        } else if var c = configText(t) {
+            // the identity covers <pkcs12>: use the whole config even when its key part lives in the Keychain
+            if KeyVault.isStripped(c), let key = KeyVault.load(name) { c = KeyVault.merge(c, key: key) }
             pair = (account(forConfig: c), v1Account(forConfig: c))
         }
         guard let (a, v1) = pair else { return ("tunnel-" + name, []) }
@@ -1013,11 +1081,12 @@ enum Credentials {
         }
     }
 
-    /// When a tunnel is removed: forget its logins unless another tunnel uses the same account.
+    /// When a tunnel is removed: forget its logins (current and older accounts) unless another tunnel uses them.
     static func forgetIfUnused(_ removed: Tunnel) {
-        let a = accounts(tunnelNamed: removed.name).account
-        let shared = listTunnels().contains { $0.isOpenVPN && $0.path != removed.path && accounts(tunnelNamed: $0.name).account == a }
-        if !shared { forget(a); forget(a + "-key") }
+        let mine = accounts(tunnelNamed: removed.name)
+        let others = listTunnels().filter { $0.isOpenVPN && $0.path != removed.path }.map { accounts(tunnelNamed: $0.name) }
+        let inUse = Set(others.flatMap { [$0.account] + $0.older })
+        for a in [mine.account] + mine.older where !inUse.contains(a) { forget(a); forget(a + "-key") }
         forget(removed.name); forget(removed.name + "-key")
     }
 
@@ -1069,6 +1138,11 @@ extension OpenVPN {
         }
         let text = configText(t)
         if let text { let p = policy(text); if !p.refused.isEmpty { throw refusal(t.name, p) } }
+        guard let connectLock = OVPNSession.takeConnectLock(t.name) else {
+            throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(t.name) is already being connected"])
+        }
+        defer { OVPNSession.releaseConnectLock(connectLock) }
+        OVPNSession.clearPending(t.name)   // questions from an earlier daemon don't apply to this one
         var out = ""
         if Helper.isInstalled && Helper.installedVersion >= 12 && t.path.hasPrefix(rootConfigDir + "/") {
             out += try Helper.run(["ovpn-up", t.name])   // the helper checks the policy again on the root-owned file

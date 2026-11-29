@@ -215,10 +215,21 @@ extension AppDelegate {
               let t = listTunnels().first(where: { $0.path == path }) else { return }
         guard confirm("Delete tunnel \(t.name)?\n\(path)", button: "Delete") else { return }
         Log.info("remove: \(t.name) (\(path))")
+        if t.isOpenVPN {
+            // Stopping can take seconds and talks to the login in progress: never on the main thread.
+            DispatchQueue.global(qos: .userInitiated).async {
+                if t.isUp, !OpenVPN.stop(t.name) {
+                    if case .failed(let why) = OpenVPN.stop(t, asRoot: { try runAsAdmin($0) }) { Log.error("remove \(t.name): \(why)") }
+                }
+                Credentials.forgetIfUnused(t)
+                DispatchQueue.main.async { MainActor.assumeIsolated {
+                    if (try? FileManager.default.removeItem(atPath: path)) == nil { self.run("rm -f \(shellQuote(path))", what: "remove \(t.name)") }
+                } }
+            }
+            return
+        }
         var cmd = ""
-        if t.isUp && t.isOpenVPN { _ = OpenVPN.stop(t.name) }
-        if t.isOpenVPN { Credentials.forgetIfUnused(t) }
-        if t.isUp && !t.isOpenVPN { cmd = wgCore("down", name: t.name) + "; " }
+        if t.isUp { cmd = wgCore("down", name: t.name) + "; " }
         if t.isUp || (try? FileManager.default.removeItem(atPath: path)) == nil {
             run(cmd + "rm -f \(shellQuote(path))", what: "remove \(t.name)")
         }
