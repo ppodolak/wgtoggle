@@ -217,6 +217,7 @@ extension AppDelegate {
             Helper.needsUpdate ? item("Update Passwordless Helper…", #selector(updateHelper))
                 : toggle("Passwordless Mode", Helper.isInstalled, #selector(togglePasswordless)),
             toggle("Use Root-Owned wg-quick", Helper.toolsInstalled, #selector(toggleTrustedTools)),
+            toggle("Keep Private Keys in Keychain", KeyVault.enabled && !Helper.isInstalled, #selector(toggleKeysInKeychain)),
             toggle("Restart Stuck Tunnels Automatically", AutoConnect.restartStuck, #selector(toggleAutoRestart)),
             .separator(),
             toggle("Global Shortcut \(HotKey.label) (Toggle All)", HotKey.enabled, #selector(toggleHotKey)),

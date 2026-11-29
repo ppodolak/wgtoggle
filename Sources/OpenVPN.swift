@@ -180,7 +180,7 @@ enum OpenVPN {
         args=(--config "$CONF" --daemon "wgtoggle-$NAME" --writepid "$PID" --log "$RUN/$NAME.log"
               --management "$SOCK" unix --management-client-user "$U"
               --management-hold --management-query-passwords --auth-retry interact
-              --setenv WGT_NAME "$NAME" --script-security 2)
+              --setenv WGT_NAME "$NAME" --script-security 2 --persist-key)
         [ -n "$DNS" ] && args+=(--up "$DNS" --down "$DNS" --down-pre)
         "$OVPN" "${args[@]}" || { tail -20 "$RUN/$NAME.log" 2>/dev/null; exit 1; }
         for i in $(seq 1 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
@@ -504,7 +504,9 @@ extension OpenVPN {
             out += try Helper.run(["ovpn-up", t.name])
         } else {
             let own = configText(t).map(hasOwnUpDown) ?? false
-            out += try asRoot(launchCommand(name: t.name, config: t.path, user: NSUserName(), openvpn: ovpn, ownScripts: own))
+            let c = try KeyVault.connectPath(t)
+            defer { c.cleanup() }   // the daemon has read it by the time the launch returns; --persist-key keeps the key
+            out += try asRoot(launchCommand(name: t.name, config: c.path, user: NSUserName(), openvpn: ovpn, ownScripts: own))
         }
         Helper.invalidateCache()
         switch connect(t.name, ask: ask) {

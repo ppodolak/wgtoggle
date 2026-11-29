@@ -78,7 +78,7 @@ extension AppDelegate {
             }
         } else {
             guard contents.contains("[Interface]"), contents.contains("[Peer]"),
-                  !confValues(contents, key: "privatekey").isEmpty else {
+                  !confValues(contents, key: "privatekey").isEmpty || contents.contains(KeyVault.wgMarker) else {
                 Log.warn("add: '\(suggestedName)' rejected: not a WireGuard or OpenVPN client config")
                 alert("Not a VPN config", "\"\(suggestedName)\" is neither a WireGuard config ([Interface] with a PrivateKey and a [Peer]) nor an OpenVPN client config (remote …).")
                 return
@@ -130,6 +130,14 @@ extension AppDelegate {
                                                : FileManager.default.fileExists(atPath: "/opt/homebrew") ? OpenVPN.configDirs[0] : OpenVPN.configDirs[1])
                          : preferredConfigDir
         let dest = "\(dir)/\(name).\(isOVPN ? "ovpn" : "conf")"
+        // Keys in the Keychain (user-writable folders only): store the key, save the config without it.
+        var saveData = data
+        if KeyVault.enabled && !dir.hasPrefix("/etc/"), let (stripped, key) = KeyVault.strip(contents) {
+            guard KeyVault.save(name, key: key) else { alert("Couldn't store the key in the Keychain", name); return }
+            let approved = HookApproval.isApproved(data)
+            saveData = Data(stripped.utf8)
+            if approved { HookApproval.approve(saveData) }
+        }
         if isOVPN && OpenVPN.binary() == nil {
             Log.info("add: openvpn not installed, installing")
             installTools(formula: "openvpn")
@@ -143,7 +151,7 @@ extension AppDelegate {
             // Write to a 0600 temp file in the same dir, then atomically rename over the target:
             // never follows a symlink at `dest` and the key is never world-readable.
             let tmp = "\(dir)/.\(name).\(UUID().uuidString).tmp"
-            guard fm.createFile(atPath: tmp, contents: data, attributes: [.posixPermissions: 0o600]),
+            guard fm.createFile(atPath: tmp, contents: saveData, attributes: [.posixPermissions: 0o600]),
                   rename(tmp, dest) == 0 else {
                 try? fm.removeItem(atPath: tmp)
                 Log.error("add: failed writing \(dest)")
@@ -155,7 +163,7 @@ extension AppDelegate {
             // Root-owned dir: stage in the user's private temp dir, then let root copy the *contents*
             // (`install` reads through, writes a fresh root-owned 0600 file; no chmod on a swappable path).
             let tmp = NSTemporaryDirectory() + UUID().uuidString
-            fm.createFile(atPath: tmp, contents: data, attributes: [.posixPermissions: 0o600])
+            fm.createFile(atPath: tmp, contents: saveData, attributes: [.posixPermissions: 0o600])
             run("/usr/bin/install -m 600 \(shellQuote(tmp)) \(shellQuote(dest)); rc=$?; rm -f \(shellQuote(tmp)); exit $rc",
                 what: "save \(name)")
         }

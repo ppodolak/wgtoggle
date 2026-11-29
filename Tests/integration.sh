@@ -32,6 +32,17 @@ grep -q "10.99.1" <<< "$(netstat -rn -f inet)" || fail "route not installed"
 "$W" down ci
 [[ "$(state ci)" == down ]] || fail "expected down after wgtoggle down"
 
+echo "== private keys in the Keychain"
+"$W" keys on
+grep -qi "^PrivateKey" "$CONF_DIR/ci.conf" && fail "key still in the config file"
+"$W" up ci
+[[ "$(state ci)" == up ]] || fail "up with the key from the Keychain"
+ls "${TMPDIR:-/tmp}"/wgtoggle-key.* > /dev/null 2>&1 && fail "temporary full config left behind"
+"$W" down ci
+[[ "$(state ci)" == down ]] || fail "down with keys in the Keychain"
+"$W" keys off
+grep -qi "^PrivateKey" "$CONF_DIR/ci.conf" || fail "key not restored to the file"
+
 echo "== kill switch (real pf): a protected tunnel that's down blocks its networks"
 cat > "$CONF_DIR/ks.conf" <<CONF
 [Interface]

@@ -263,6 +263,43 @@ do {
     try? FileManager.default.removeItem(atPath: dir)
 }
 
+print("private keys in the Keychain")
+do {
+    let wg = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.9.0.2/32\n[Peer]\nAllowedIPs = 10.9.0.0/16\n"
+    let (ws, wk) = KeyVault.strip(wg)!
+    check(!ws.contains("yAnz5TF") && ws.contains(KeyVault.wgMarker) && wk == "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=", "WireGuard key stripped from the file")
+    check(KeyVault.merge(ws, key: wk) == wg, "WireGuard round trip is exact")
+    let ov = "client\nremote x 1\n<ca>\nCA\n</ca>\n<key>\n-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n</key>\n"
+    let (os, ok) = KeyVault.strip(ov)!
+    check(!os.contains("SECRET") && os.contains("<ca>") && KeyVault.merge(os, key: ok) == ov, "OpenVPN <key> stripped and restored exactly")
+    let p12 = "client\nremote x 1\n<pkcs12>\nMIIBASE64\n</pkcs12>\n"
+    check(KeyVault.strip(p12).map { KeyVault.merge($0.stripped, key: $0.key) } == p12, "OpenVPN <pkcs12> round trip")
+    check(KeyVault.strip("client\nremote x 1\n") == nil, "config without a key is left alone")
+
+    let dir = NSTemporaryDirectory() + "kv-\(UUID().uuidString.prefix(6))"
+    try! FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let name = "kvtest\(Int.random(in: 1000...9999))"
+    let path = dir + "/\(name).conf"
+    try! wg.write(toFile: path, atomically: true, encoding: .utf8)
+    HookApproval.approve(Data(wg.utf8))
+    let t = Tunnel(name: name, path: path)
+    check(KeyVault.migrate([t], intoKeychain: true).isEmpty, "migrate into the Keychain")
+    let onDisk = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+    check(!onDisk.contains("yAnz5TF") && KeyVault.load(name) == wk, "file has no key, Keychain has it")
+    check(HookApproval.isApproved(Data(onDisk.utf8)), "approval carried over to the rewritten file")
+    let c = try! KeyVault.connectPath(t)
+    let attrs = try? FileManager.default.attributesOfItem(atPath: c.path)
+    let dirAttrs = try? FileManager.default.attributesOfItem(atPath: (c.path as NSString).deletingLastPathComponent)
+    check((try? String(contentsOfFile: c.path, encoding: .utf8)) == wg && (attrs?[.posixPermissions] as? Int) == 0o600
+          && (dirAttrs?[.posixPermissions] as? Int) == 0o700 && c.path.hasSuffix("/\(name).conf"), "connect copy: full config, 0600 in a 0700 folder, same file name")
+    c.cleanup()
+    check(!FileManager.default.fileExists(atPath: c.path), "connect copy removed afterwards")
+    check(KeyVault.migrate([t], intoKeychain: false).isEmpty && (try? String(contentsOfFile: path, encoding: .utf8)) == wg && KeyVault.load(name) == nil,
+          "migrate back: key in the file again, Keychain item gone")
+    try? FileManager.default.removeItem(atPath: dir)
+    KeyVault.delete(name)
+}
+
 print("restart backoff")
 let now = Date()
 check(restartDelay(previous: [], now: now) == 10, "first restart after 10s")

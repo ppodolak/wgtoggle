@@ -29,7 +29,7 @@ extension AppDelegate {
         let wg = allowed.filter { !$0.isOpenVPN }
         let viaHelper = Helper.isInstalled ? wg.filter { $0.path.hasPrefix(Helper.configDir + "/") } : []
         let viaAdmin = wg.filter { t in !viaHelper.contains { $0.path == t.path } }
-        let cmd = viaAdmin.map { wgQuick(verb, $0.path) }.joined(separator: up ? " && " : "; ")
+        let adminTunnels = viaAdmin
         let names = allowed.map(\.name).joined(separator: ", ")
         let ask = ovpnAsker()
         runTask(what: ovpn.isEmpty ? "wg-quick \(verb)" : "\(verb) \(names)", status: "\(up ? "Connecting" : "Disconnecting") \(names)…", needsPrompt: !viaAdmin.isEmpty) {
@@ -40,7 +40,16 @@ extension AppDelegate {
                     out += "\(t.name): \(error.localizedDescription)\n"
                 }
             }
-            if !cmd.isEmpty { out += try runAsAdmin(cmd) }
+            if !adminTunnels.isEmpty {
+                // Keys kept in the Keychain: connect from a temporary full copy, removed right after.
+                var cleanups: [() -> Void] = []
+                defer { cleanups.forEach { $0() } }
+                let paths = try adminTunnels.map { t -> String in
+                    guard up else { return t.path }
+                    let c = try KeyVault.connectPath(t); cleanups.append(c.cleanup); return c.path
+                }
+                out += try runAsAdmin(paths.map { wgQuick(verb, $0) }.joined(separator: up ? " && " : "; "))
+            }
             for t in ovpn {
                 if up { out += try OpenVPN.start(t, asRoot: { try runAsAdmin($0) }, ask: ask) }
                 else { out += OpenVPN.stop(t, asRoot: { try runAsAdmin($0) }) }
@@ -247,7 +256,9 @@ extension AppDelegate {
                 _ = try? Helper.run(["down", t.name])
                 return try Helper.run(["up", t.name])
             }
-            return try runAsAdmin(wgQuick("down", t.path) + "; " + wgQuick("up", t.path))
+            let c = try KeyVault.connectPath(t)
+            defer { c.cleanup() }
+            return try runAsAdmin(wgQuick("down", t.path) + "; " + wgQuick("up", c.path))
         }
     }
 

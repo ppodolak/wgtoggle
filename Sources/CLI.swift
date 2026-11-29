@@ -18,6 +18,7 @@ enum CLI {
           dns                   active split-DNS resolvers (/etc/resolver)
           dns repair            clean up resolvers left by crashed tunnels or a reboot
           import FILE [NAME]    add a WireGuard .conf or OpenVPN .ovpn (referenced files are inlined)
+          keys [on|off]         keep private keys in the Keychain instead of the config files
           killswitch [on|off NAME…]  block a tunnel's networks while it's down (status, apply, disable)
           check NAME [TARGET]   show or set a connectivity check (host:port or http(s) URL); --clear removes it
           health                run every configured check now (exit 1 if one fails, 4 if a state is unknown)
@@ -109,6 +110,24 @@ enum CLI {
             return 0
         case "import":
             return importConfig(rest)
+        case "keys":
+            // keys [status] | on | off: private keys in the Keychain (user-writable configs only)
+            let mine = listTunnels().filter { !$0.path.hasPrefix("/etc/") }
+            switch rest.first ?? "status" {
+            case "status":
+                let inKC = mine.filter { (try? String(contentsOfFile: $0.path, encoding: .utf8)).map(KeyVault.isStripped) ?? false }
+                print("keys in Keychain: \(KeyVault.enabled ? "on" : "off")\(inKC.isEmpty ? "" : " (" + inKC.map(\.name).joined(separator: ", ") + ")")")
+                return 0
+            case "on", "off":
+                guard !Helper.isInstalled else { fputs("wgtoggle keys: not used in passwordless mode (configs are root-owned)\n", stderr); return 1 }
+                let on = rest.first == "on"
+                let problems = KeyVault.migrate(mine, intoKeychain: on)
+                KeyVault.enabled = on
+                problems.forEach { fputs("\($0)\n", stderr) }
+                print("keys in Keychain: \(on ? "on" : "off")")
+                return problems.isEmpty ? 0 : 1
+            default: fputs("usage: wgtoggle keys [status | on | off]\n", stderr); return 2
+            }
         case "killswitch":
             // killswitch [status] | on NAME… | off NAME… | apply | disable
             let sub = rest.first ?? "status"
@@ -356,7 +375,8 @@ enum CLI {
                 do { print(try Helper.run([verb, name]), terminator: ""); ok = true }
                 catch { fputs("\(error.localizedDescription)\n", stderr); ok = false }
             } else {
-                ok = sudoWgQuick(verb, t.path)
+                if up, let c = try? KeyVault.connectPath(t) { ok = sudoWgQuick(verb, c.path); c.cleanup() }
+                else { ok = sudoWgQuick(verb, t.path) }
             }
             Helper.invalidateCache()
             if !ok { rc = 1; Log.error("cli: wg-quick \(verb) \(name) failed") }

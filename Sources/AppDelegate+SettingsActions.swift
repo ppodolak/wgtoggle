@@ -68,6 +68,19 @@ extension AppDelegate {
         }
     }
 
+    @objc func toggleKeysInKeychain() {
+        if Helper.isInstalled {
+            alert("Not needed in passwordless mode", "Your configs are root-owned, so nothing running as you can read their keys.")
+            return
+        }
+        let target = !KeyVault.enabled
+        let mine = listTunnels().filter { !$0.path.hasPrefix("/etc/") }
+        let problems = KeyVault.migrate(mine, intoKeychain: target)
+        KeyVault.enabled = target
+        Log.info("private keys \(target ? "moved to" : "moved back from") the Keychain for \(mine.map(\.name).joined(separator: ", "))")
+        if !problems.isEmpty { alert("Some keys couldn't be moved", problems.joined(separator: "\n")) }
+    }
+
     @objc func toggleAutoRestart() { AutoConnect.restartStuck.toggle(); Log.info("auto-restart stuck: \(AutoConnect.restartStuck)") }
 
     @objc func toggleHotKey() { HotKey.enabled.toggle(); HotKey.apply(); Log.info("global shortcut: \(HotKey.enabled)") }
@@ -82,6 +95,9 @@ extension AppDelegate {
             return
         }
         let movable = listTunnels().filter { !$0.path.hasPrefix(Helper.configDir + "/") && !$0.path.hasPrefix(OpenVPN.rootConfigDir + "/") }
+        // Root-owned configs are out of reach anyway: keys kept in the Keychain go back into them.
+        let keyProblems = KeyVault.migrate(movable, intoKeychain: false)
+        guard keyProblems.isEmpty else { alert("Can't move the configs yet", keyProblems.joined(separator: "\n")); return }
         // Every config moved into the root-owned dir must have approved hooks first.
         guard movable.allSatisfy({ ensureHooksApproved($0) }) else { return }
         let a = NSAlert()
