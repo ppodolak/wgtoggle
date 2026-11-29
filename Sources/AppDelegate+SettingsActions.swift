@@ -70,15 +70,18 @@ extension AppDelegate {
 
     @objc func toggleKeysInKeychain() {
         if Helper.isInstalled {
-            alert("Not needed in passwordless mode", "Your configs are root-owned, so nothing running as you can read their keys.")
+            alert("Not available in passwordless mode", "Your configs are root-owned, so only root can read them, which already protects the keys. Turn passwordless mode off to keep keys in the Keychain instead.")
             return
         }
         let target = !KeyVault.enabled
         let mine = listTunnels().filter { !$0.path.hasPrefix("/etc/") }
-        let problems = KeyVault.migrate(mine, intoKeychain: target)
+        let r = KeyVault.migrate(mine, intoKeychain: target)
+        guard r.problems.isEmpty else {
+            alert("Nothing was changed", r.problems.joined(separator: "\n"))
+            return
+        }
         KeyVault.enabled = target
-        Log.info("private keys \(target ? "moved to" : "moved back from") the Keychain for \(mine.map(\.name).joined(separator: ", "))")
-        if !problems.isEmpty { alert("Some keys couldn't be moved", problems.joined(separator: "\n")) }
+        Log.info("private keys \(target ? "moved to" : "moved back from") the Keychain for \(r.moved.joined(separator: ", "))")
     }
 
     @objc func toggleAutoRestart() { AutoConnect.restartStuck.toggle(); Log.info("auto-restart stuck: \(AutoConnect.restartStuck)") }
@@ -96,8 +99,9 @@ extension AppDelegate {
         }
         let movable = listTunnels().filter { !$0.path.hasPrefix(Helper.configDir + "/") && !$0.path.hasPrefix(OpenVPN.rootConfigDir + "/") }
         // Root-owned configs are out of reach anyway: keys kept in the Keychain go back into them.
-        let keyProblems = KeyVault.migrate(movable, intoKeychain: false)
+        let keyProblems = KeyVault.migrate(movable, intoKeychain: false).problems
         guard keyProblems.isEmpty else { alert("Can't move the configs yet", keyProblems.joined(separator: "\n")); return }
+        if KeyVault.enabled { KeyVault.enabled = false }
         // Every config moved into the root-owned dir must have approved hooks first.
         guard movable.allSatisfy({ ensureHooksApproved($0) }) else { return }
         let a = NSAlert()

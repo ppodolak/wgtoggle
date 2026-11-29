@@ -45,6 +45,7 @@ enum TunnelOps {
         for t in tunnels { try visit(t) }
 
         var out = ""
+        defer { KillSwitch.follow(order, asRoot: asRoot) }   // protected tunnels that came up: let them through
         for t in order {
             if t.isUp { continue }
             var hopIPs: [String] = [], hopIface: String?
@@ -82,6 +83,7 @@ enum TunnelOps {
             do { if t.isUp || t.state == .unknown { out += try down(t, asRoot: asRoot) } } catch { errors.append(error) }
             out += Hops.removeRoutes(for: t.name, asRoot: asRoot)
         }
+        KillSwitch.follow(order, asRoot: asRoot)   // a protected tunnel that's down: its networks are blocked now
         return (out, errors)
     }
 

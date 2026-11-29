@@ -254,13 +254,34 @@ do {
     try! FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     try! "[Interface]\nPrivateKey = A\n[Peer]\nAllowedIPs = 10.40.0.0/16, 0.0.0.0/0, 128.0.0.0/1, fd40::/48\n".write(toFile: dir + "/a.conf", atomically: true, encoding: .utf8)
     try! "client\nremote x 1\nroute 10.41.0.0 255.255.0.0\n".write(toFile: dir + "/b.ovpn", atomically: true, encoding: .utf8)
-    let n = KillSwitch.nets(for: [Tunnel(name: "a", path: dir + "/a.conf"), Tunnel(name: "b", path: dir + "/b.ovpn")])
-    check(n.nets == ["10.40.0.0/16", "fd40::/48", "10.41.0.0/16"], "protected networks from WireGuard and OpenVPN configs (\(n.nets))")
-    check(n.skipped.count == 2, "default-like routes never blocked (would cut the internet)")
-    check(bashN(KillSwitch.script) && KillSwitch.command(["10.40.0.0/16"]).contains("'10.40.0.0/16'"), "kill switch script parses, networks quoted")
-    let bad = Process(); bad.executableURL = URL(fileURLWithPath: "/bin/bash"); bad.arguments = ["-c", KillSwitch.script, "ks", "10.0.0.0/8;rm"]
+    let ta = Tunnel(name: "a", path: dir + "/a.conf"), tb = Tunnel(name: "b", path: dir + "/b.ovpn")
+    let ra = configText(ta).map(tunnelRoutes) ?? [], rb = configText(tb).map(tunnelRoutes) ?? []
+    check(KillSwitch.kind(ta) == "full tunnel" && KillSwitch.kind(tb) == "private networks", "protection kind from what a tunnel routes")
+    let down = KillSwitch.tokens(for: [(ta, ra, nil), (tb, rb, nil)], servers: ["203.0.113.9"])
+    check(down == ["allow:203.0.113.9", "net:fd40::/48", "net:10.40.0.0/16", "net:10.41.0.0/16", "full"], "tokens: servers first, most specific first, full tunnel last (\(down))")
+    let up = KillSwitch.tokens(for: [(ta, ra, "utun7"), (tb, rb, nil)], servers: [])
+    check(up.contains("net:10.40.0.0/16@utun7") && up.contains("net:10.41.0.0/16") && up.last == "full@utun7", "an up tunnel's networks are bound to its own interface (\(up))")
+    func ksPrint(_ tokens: [String]) -> (Int32, String) {
+        let p = Process(), pipe = Pipe(); p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = ["-c", KillSwitch.script, "ks", "--print"] + tokens; p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        try! p.run(); let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); p.waitUntilExit()
+        return (p.terminationStatus, out)
+    }
+    // Another tunnel covering the same network (10.0.0.0/8 via utun5) must not carry a protected narrower one.
+    let nested = ksPrint(["net:10.40.0.0/16", "net:10.0.0.0/8@utun5"]).1.split(separator: "\n").map(String.init)
+    check(nested == ["pass out quick on lo0 all", "block return out quick inet from any to 10.40.0.0/16",
+                     "pass out quick on utun5 inet from any to 10.0.0.0/8", "block return out quick inet from any to 10.0.0.0/8"],
+          "pf rules: a down tunnel's network is blocked everywhere, even inside a broader tunnel (\(nested))")
+    let fullDown = ksPrint(["allow:203.0.113.9", "full"]).1
+    check(fullDown.contains("pass out quick inet from any to 203.0.113.9") && fullDown.contains("port 53") && fullDown.hasSuffix("block return out quick all\n")
+          && !fullDown.contains(" on en"), "pf rules: full tunnel down blocks all but the server, LAN and DNS, on any interface")
+    let fullUp = ksPrint(["full@utun9"]).1
+    check(fullUp.contains("pass out quick on utun9 all") && !fullUp.contains("port 53"), "pf rules: full tunnel up allows only its interface (no DNS bypass)")
+    check(ksPrint(["net:10.0.0.0/8@en0"]).0 == 2 && ksPrint(["full@lo0"]).0 == 2 && ksPrint(["allow:1.2.3.4;id"]).0 == 2, "only utun interfaces and real addresses are accepted")
+    check(bashN(KillSwitch.script) && KillSwitch.command(["net:10.40.0.0/16"]).contains("'net:10.40.0.0/16'"), "kill switch script parses, tokens quoted")
+    let bad = Process(); bad.executableURL = URL(fileURLWithPath: "/bin/bash"); bad.arguments = ["-c", KillSwitch.script, "ks", "net:10.0.0.0/8;rm"]
     bad.standardError = FileHandle.nullDevice; bad.standardOutput = FileHandle.nullDevice; try! bad.run(); bad.waitUntilExit()
-    check(bad.terminationStatus == 2, "kill switch script rejects anything that isn't a network")
+    check(bad.terminationStatus == 2, "kill switch script rejects anything that isn't a rule token")
     try? FileManager.default.removeItem(atPath: dir)
 }
 
@@ -284,7 +305,7 @@ do {
     try! wg.write(toFile: path, atomically: true, encoding: .utf8)
     HookApproval.approve(Data(wg.utf8))
     let t = Tunnel(name: name, path: path)
-    check(KeyVault.migrate([t], intoKeychain: true).isEmpty, "migrate into the Keychain")
+    check(KeyVault.migrate([t], intoKeychain: true).problems.isEmpty, "migrate into the Keychain")
     let onDisk = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
     check(!onDisk.contains("yAnz5TF") && KeyVault.load(name) == wk, "file has no key, Keychain has it")
     check(HookApproval.isApproved(Data(onDisk.utf8)), "approval carried over to the rewritten file")
@@ -295,8 +316,20 @@ do {
           && (dirAttrs?[.posixPermissions] as? Int) == 0o700 && c.path.hasSuffix("/\(name).conf"), "connect copy: full config, 0600 in a 0700 folder, same file name")
     c.cleanup()
     check(!FileManager.default.fileExists(atPath: c.path), "connect copy removed afterwards")
-    check(KeyVault.migrate([t], intoKeychain: false).isEmpty && (try? String(contentsOfFile: path, encoding: .utf8)) == wg && KeyVault.load(name) == nil,
+    check(KeyVault.migrate([t], intoKeychain: false).problems.isEmpty && (try? String(contentsOfFile: path, encoding: .utf8)) == wg && KeyVault.load(name) == nil,
           "migrate back: key in the file again, Keychain item gone")
+    // all or nothing: the second file can't be rewritten, so the first is put back and no Keychain item stays
+    let n2 = name + "b", p2 = dir + "/\(n2).conf"
+    try! wg.write(toFile: p2, atomically: true, encoding: .utf8)
+    let lockedDir = dir + "/locked"; try! FileManager.default.createDirectory(atPath: lockedDir, withIntermediateDirectories: true)
+    let p3 = lockedDir + "/\(name)c.conf"; try! wg.write(toFile: p3, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedDir)   // can't create the temp file
+    let r = KeyVault.migrate([Tunnel(name: n2, path: p2), Tunnel(name: name + "c", path: p3)], intoKeychain: true)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir)
+    check(!r.problems.isEmpty && r.moved.isEmpty && (try? String(contentsOfFile: p2, encoding: .utf8)) == wg
+          && KeyVault.load(n2) == nil && KeyVault.load(name + "c") == nil, "Keychain migration is all or nothing (\(r.problems))")
+    check(KeyVault.storage(Tunnel(name: n2, path: p2)) == "config file" && KeyVault.storage(Tunnel(name: "x", path: "/etc/wireguard/x.conf")).hasPrefix("root-owned"),
+          "per-config key storage is reported")
     try? FileManager.default.removeItem(atPath: dir)
     KeyVault.delete(name)
 }
@@ -349,7 +382,7 @@ do {
     PersistentKeepalive = 25
 
     [Peer]
-    PublicKey = \(pub)
+    PublicKey = \(WGKeys.publicKey(WGKeys.generate())!)
     Endpoint = [2001:db8::9]:443
     AllowedIPs = 0.0.0.0/0
     """
@@ -369,6 +402,59 @@ do {
     var off = c; off.table = "off"
     check(off.routes.routes.isEmpty, "Table = off adds no routes")
     check(WGCore.splitEndpoint("[2001:db8::1]:51820")! == ("2001:db8::1", 51820) && WGCore.splitEndpoint("h.example:7")! == ("h.example", 7), "endpoint host/port")
+}
+
+print("WireGuard core: strict config validation")
+do {
+    let k = WGKeys.generate(), pub = WGKeys.publicKey(k)!
+    func bad(_ body: String) -> Bool { (try? WGConfig.parse("[Interface]\nPrivateKey = \(k)\n" + body)) == nil }
+    check(!bad("Address = 10.0.0.2/32, fd00::2\nMTU = 1420\nListenPort = 0\nSaveConfig = true\n[Peer]\nPublicKey = \(pub)\nEndpoint = h.example:51820\nAllowedIPs = 10.0.0.0/24, 10.1.0.1\nPersistentKeepalive = off\n"),
+          "a normal config (bare IPs, SaveConfig, keepalive off) parses")
+    for (body, what) in [("Adress = 10.0.0.2/32\n", "misspelled key"), ("MTU = 12\n", "MTU too small"), ("MTU = abc\n", "MTU not a number"),
+                         ("ListenPort = 70000\n", "listen port out of range"), ("Address = 10.0.0.300/32\n", "bad address"),
+                         ("DNS = 1.1.1.1; rm -rf /\n", "bad DNS value"), ("Table = 1234\n", "unsupported Table"), ("FwMark = 51820\n", "FwMark on macOS"),
+                         ("[Peer]\nPublicKey = \(pub)\nEndpoint = host\n", "endpoint without port"),
+                         ("[Peer]\nPublicKey = \(pub)\nEndpoint = host:0\n", "endpoint port 0"),
+                         ("[Peer]\nPublicKey = \(pub)\nPersistentKeepalive = 99999\n", "keepalive out of range"),
+                         ("[Peer]\nPublicKey = \(pub)\nAllowedIPs = 10.0.0.0/33\n", "bad AllowedIPs"),
+                         ("[Peer]\nPublicKey = \(pub)\n[Peer]\nPublicKey = \(pub)\n", "duplicate peer"),
+                         ("[Peer]\nAllowedIPs = 10.0.0.0/8\n", "peer without a key"), ("[Interfaces]\n", "unknown section"),
+                         ("[Interface]\n", "two [Interface] sections")] {
+        check(bad(body), "rejected: \(what)")
+    }
+    check((try? WGConfig.parse("Address = 10.0.0.2/32\n[Interface]\nPrivateKey = \(k)\n")) == nil, "keys outside a section rejected")
+    let msg = { () -> String in do { _ = try WGConfig.parse("[Interface]\nPrivateKey = \(k)\n\nMTU = 5\n"); return "" } catch { return error.localizedDescription } }()
+    check(msg.hasPrefix("line 4:"), "errors name the line (\(msg))")
+
+    check(WGCore.maskedEqual([10, 7, 0, 0], [10, 7, 5, 1], 16) && !WGCore.maskedEqual([10, 7, 0, 0], [10, 8, 0, 0], 16)
+          && WGCore.maskedEqual([128, 0, 0, 0], [255, 1, 2, 3], 1), "prefix comparison for route checks")
+    let pk = String(repeating: "ab", count: 32)
+    let peers = WGCore.parsePeers("private_key=\(pk)\nlisten_port=0\npublic_key=\(pk)\nlast_handshake_time_sec=42\nrx_bytes=10\ntx_bytes=20\nprotocol_version=1")
+    check(peers?.count == 1 && peers?[0].hs == 42 && peers?[0].rx == 10 && peers?[0].tx == 20, "UAPI status parsed")
+    check(WGCore.parsePeers("public_key=xyz\n") == nil && WGCore.parsePeers("public_key=\(pk)\nrx_bytes=lots\n") == nil, "malformed UAPI status rejected")
+
+    // UAPI replies: only a complete one ending in errno=0 counts
+    func uapiReply(_ reply: String) -> String? {
+        let path = NSTemporaryDirectory() + "uapi-\(UUID().uuidString.prefix(6)).sock"
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in path.utf8CString.withUnsafeBytes { buf.copyMemory(from: $0) } }
+        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        listen(fd, 1)
+        let th = Thread {
+            let c = accept(fd, nil, nil); guard c >= 0 else { return }
+            var buf = [UInt8](repeating: 0, count: 4096); _ = read(c, &buf, buf.count)
+            let b = Array(reply.utf8); _ = b.withUnsafeBytes { write(c, $0.baseAddress, b.count) }
+            Thread.sleep(forTimeInterval: 1.5); close(c)
+        }
+        th.start()
+        defer { close(fd); unlink(path) }
+        return try? WGCore.uapi("utun99", "get=1\n\n", socket: path, timeout: 1)
+    }
+    check(uapiReply("listen_port=1\nerrno=0\n\n") == "listen_port=1", "complete UAPI reply accepted")
+    check(uapiReply("listen_port=1\nerrno=0\n") == nil, "UAPI reply without its terminator rejected")
+    check(uapiReply("listen_port=1\n") == nil, "UAPI reply without errno rejected")
+    check(uapiReply("errno=22\n\n") == nil, "UAPI error reported")
 }
 
 print("restart backoff")

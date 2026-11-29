@@ -95,7 +95,8 @@ enum CLI {
                 }
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-                p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock, "/bin/bash", "-c", SplitDNS.repairScript()]
+                p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock, "/bin/bash", "-c", #"/bin/bash -c "$1"; "$0" wgcore dns-repair"#,
+                               Bundle.main.executablePath ?? CommandLine.arguments[0], SplitDNS.repairScript()]
                 do { try p.run() } catch { return 1 }
                 p.waitUntilExit()
                 return p.terminationStatus == 0 ? 0 : 1
@@ -139,17 +140,24 @@ enum CLI {
             let mine = listTunnels().filter { !$0.path.hasPrefix("/etc/") }
             switch rest.first ?? "status" {
             case "status":
-                let inKC = mine.filter { (try? String(contentsOfFile: $0.path, encoding: .utf8)).map(KeyVault.isStripped) ?? false }
-                print("keys in Keychain: \(KeyVault.enabled ? "on" : "off")\(inKC.isEmpty ? "" : " (" + inKC.map(\.name).joined(separator: ", ") + ")")")
+                print("keys in Keychain: \(KeyVault.enabled ? "on" : "off")\(Helper.isInstalled ? " (passwordless mode: configs are root-owned, the Keychain isn't used)" : "")")
+                for t in listTunnels() where !t.isOpenVPN || !t.path.hasPrefix("/etc/") { print("  \(t.name): \(KeyVault.storage(t))") }
                 return 0
             case "on", "off":
-                guard !Helper.isInstalled else { fputs("wgtoggle keys: not used in passwordless mode (configs are root-owned)\n", stderr); return 1 }
+                guard !Helper.isInstalled else {
+                    fputs("wgtoggle keys: not available in passwordless mode: configs are root-owned and only root can read them, which already protects the keys\n", stderr)
+                    return 1
+                }
                 let on = rest.first == "on"
-                let problems = KeyVault.migrate(mine, intoKeychain: on)
+                let r = KeyVault.migrate(mine, intoKeychain: on)
+                guard r.problems.isEmpty else {
+                    r.problems.forEach { fputs("\($0)\n", stderr) }
+                    fputs("wgtoggle keys: nothing changed\n", stderr)
+                    return 1
+                }
                 KeyVault.enabled = on
-                problems.forEach { fputs("\($0)\n", stderr) }
-                print("keys in Keychain: \(on ? "on" : "off")")
-                return problems.isEmpty ? 0 : 1
+                print("keys in Keychain: \(on ? "on" : "off")\(r.moved.isEmpty ? "" : " (moved: " + r.moved.joined(separator: ", ") + ")")")
+                return 0
             default: fputs("usage: wgtoggle keys [status | on | off]\n", stderr); return 2
             }
         case "killswitch":
@@ -161,7 +169,8 @@ enum CLI {
             switch sub {
             case "status":
                 print("protected tunnels: \(KillSwitch.tunnels.sorted().joined(separator: ", ").isEmpty ? "none" : KillSwitch.tunnels.sorted().joined(separator: ", "))")
-                print(KillSwitch.isActive ? "active, blocking: \(KillSwitch.activeNets.joined(separator: ", "))" : "not active")
+                for n in KillSwitch.tunnels.sorted() { if let t = listTunnels().first(where: { $0.name == n }) { print("  \(n): \(KillSwitch.kind(t))") } }
+                print(KillSwitch.isActive ? "active, rules: \(KillSwitch.activeRules.joined(separator: " "))" : "not active")
                 return 0
             case "on": KillSwitch.tunnels.formUnion(names)
             case "off": KillSwitch.tunnels.subtract(names)

@@ -230,7 +230,9 @@ extension AppDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in MainActor.assumeIsolated { self?.autoConnect(reason: "launch") } }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { MainActor.assumeIsolated { self.autoConnect(reason: "wake") } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { MainActor.assumeIsolated { self.checkKillSwitch(reason: "wake") } }
         }
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.checkKillSwitch(reason: "check") } }
         let monitor = NWPathMonitor()
         let wasSatisfied = LockedBox<Bool>()
         monitor.pathUpdateHandler = { path in
@@ -238,10 +240,22 @@ extension AppDelegate {
             if ok && wasSatisfied.get() == false {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { MainActor.assumeIsolated { self.autoConnect(reason: "network change") } }
             }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { MainActor.assumeIsolated { self.checkKillSwitch(reason: "network change") } }
             wasSatisfied.set(ok)
         }
         monitor.start(queue: DispatchQueue(label: "wgtoggle.path"))
         pathMonitor = monitor
+    }
+
+    /// The kill switch only protects while pf really holds its rules: check, and reload them if pf was disabled,
+    /// flushed or the rules no longer match the tunnels' interfaces (passwordless mode only: no prompts).
+    func checkKillSwitch(reason: String) {
+        guard !KillSwitch.tunnels.isEmpty, busy == nil else { return }
+        DispatchQueue.global(qos: .utility).async {
+            guard let fixed = KillSwitch.verify() else { return }
+            Log.warn("kill switch (\(reason)): \(fixed); rules reloaded")
+            DispatchQueue.main.async { Notify.post(title: "Kill switch restored", body: fixed) }
+        }
     }
 
     func autoConnect(reason: String) {

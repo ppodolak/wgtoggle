@@ -33,6 +33,53 @@ grep -q "10.99.1" <<< "$(netstat -rn -f inet)" || fail "route not installed"
 "$W" down ci
 [[ "$(state ci)" == down ]] || fail "expected down after wgtoggle down"
 
+mkconf() {   # mkconf NAME OCTET [extra Interface lines…]
+  local n=$1 o=$2; shift 2
+  { echo "[Interface]"; echo "PrivateKey = $("$W" genkey)"; echo "Address = 10.$o.0.2/32"; for l in "$@"; do echo "$l"; done
+    echo; echo "[Peer]"; echo "PublicKey = $("$W" genkey | "$W" pubkey)"; echo "Endpoint = 127.0.0.1:5$o"; echo "AllowedIPs = 10.$o.1.0/24"; } > "$CONF_DIR/$n.conf"
+  chmod 600 "$CONF_DIR/$n.conf"
+  defaults write local.wgtoggle approvedHookHashes -array-add "$(shasum -a 256 "$CONF_DIR/$n.conf" | cut -c1-64)"
+}
+ifaces() { ifconfig -l | tr ' ' '\n' | grep -c '^utun' || true; }
+
+echo "== a failing PostUp hook rolls the connect back"
+mkconf hookfail 91 "PostUp = false"
+before=$(ifaces)
+if "$W" up hookfail 2> /dev/null; then fail "up succeeded although PostUp failed"; fi
+[[ "$(state hookfail)" == down && "$(ifaces)" == "$before" ]] || fail "failed connect left an interface behind"
+! grep -q "10.91.1" <<< "$(netstat -rn -f inet)" || fail "failed connect left routes behind"
+rm -f "$CONF_DIR/hookfail.conf"
+
+echo "== a route another tunnel already owns fails the connect"
+mkconf rta 92; mkconf rtb 93
+sed -i '' 's|^AllowedIPs = 10.93.1.0/24|AllowedIPs = 10.92.1.0/24|' "$CONF_DIR/rtb.conf"
+"$W" up rta
+if "$W" up rtb 2> /dev/null; then fail "rtb came up without its route"; fi
+[[ "$(state rtb)" == down && "$(state rta)" == up ]] || fail "route conflict: wrong states"
+"$W" down rta
+rm -f "$CONF_DIR/rta.conf" "$CONF_DIR/rtb.conf"
+
+echo "== global DNS: shared by two tunnels, original servers and search domains restored"
+SVC=$(networksetup -listallnetworkservices | tail -n +2 | grep -v '^\*' | head -1)
+sudo networksetup -setdnsservers "$SVC" 9.9.9.9 && sudo networksetup -setsearchdomains "$SVC" home.test
+mkconf gda 94 "DNS = 10.94.0.53, a.test"; mkconf gdb 95 "DNS = 10.95.0.53, b.test"
+"$W" up gda; "$W" up gdb
+[[ "$(networksetup -getdnsservers "$SVC")" == 10.95.0.53 && "$(networksetup -getsearchdomains "$SVC")" == b.test ]] || fail "newest tunnel's DNS not applied"
+"$W" down gda
+[[ "$(networksetup -getdnsservers "$SVC")" == 10.95.0.53 ]] || fail "taking A down overwrote B's DNS"
+"$W" down gdb
+[[ "$(networksetup -getdnsservers "$SVC")" == 9.9.9.9 && "$(networksetup -getsearchdomains "$SVC")" == home.test ]] || fail "original DNS/search not restored: $(networksetup -getdnsservers "$SVC") / $(networksetup -getsearchdomains "$SVC")"
+echo "== global DNS after a crash or reboot (runtime state gone, DNS still changed)"
+"$W" up gda
+sudo pkill -9 -f "wgcore monitor gda" || true
+sudo pkill -9 -x wireguard-go || true
+sleep 1; sudo rm -rf /var/run/wgtoggle-wg
+[[ "$(networksetup -getdnsservers "$SVC")" == 10.94.0.53 ]] || fail "crash simulation: DNS should still be the tunnel's"
+"$W" dns repair > /dev/null
+[[ "$(networksetup -getdnsservers "$SVC")" == 9.9.9.9 && "$(networksetup -getsearchdomains "$SVC")" == home.test ]] || fail "dns repair didn't restore the original DNS"
+sudo networksetup -setdnsservers "$SVC" Empty; sudo networksetup -setsearchdomains "$SVC" Empty
+rm -f "$CONF_DIR/gda.conf" "$CONF_DIR/gdb.conf"
+
 echo "== multi-hop: hopb reaches its server through ci"
 cat > "$CONF_DIR/hopb.conf" <<CONF
 [Interface]
@@ -116,6 +163,19 @@ curl -sm8 -o /dev/null https://1.1.1.1 || fail "1.1.1.1 not reachable before the
 grep -q "1.1.1.1/32" <<< "$("$W" killswitch status)" || fail "kill switch not active"
 if curl -sm5 -o /dev/null https://1.1.1.1; then fail "kill switch didn't block the protected network"; fi
 curl -sm8 -o /dev/null https://example.com || fail "kill switch blocked unrelated internet"
+rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
+grep -q "block return out quick inet from any to 1.1.1.1" <<< "$rules" || fail "no block rule for the down tunnel: $rules"
+! grep -qE "on (en|bridge)[0-9]" <<< "$rules" || fail "rules name physical interfaces (new adapters wouldn't be covered)"
+# while ks is up, its network may leave only through ks's own interface (not through any other VPN)
+"$W" up ks
+KS_IF=$(route -n get 1.1.1.1 | awk '/interface:/ {print $2}')
+rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
+grep -q "pass out quick on $KS_IF inet from any to 1.1.1.1" <<< "$rules" || fail "rules not bound to ks's interface $KS_IF: $rules"
+[[ "$(grep -c "^pass out quick on utun" <<< "$rules")" == 1 ]] || fail "another tunnel interface is allowed too: $rules"
+"$W" down ks
+grep -q "pass out quick on utun" <<< "$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)" && fail "rules still allow the old interface after down"
+# pf flushed behind our back: the status check notices
+sudo pfctl -a com.apple/wgtoggle -F rules 2>/dev/null
 "$W" killswitch disable
 curl -sm8 -o /dev/null https://1.1.1.1 || fail "still blocked after turning the kill switch off"
 grep -q "not active" <<< "$("$W" killswitch status)" || fail "kill switch still reported active"

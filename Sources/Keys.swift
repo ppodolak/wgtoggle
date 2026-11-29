@@ -101,31 +101,59 @@ enum KeyVault {
     /// Moves keys of the given (user-writable) configs into the Keychain, or back into the files.
     /// Keeps hook approvals valid across the rewrite. Returns problems, if any.
     @discardableResult
-    static func migrate(_ tunnels: [Tunnel], intoKeychain: Bool) -> [String] {
-        var problems: [String] = []
+    /// Moves keys into the Keychain (or back into the files) for all `tunnels`, all or nothing: keys are saved
+    /// (or read) first, then the files are rewritten; if any step fails, rewritten files get their original text
+    /// back and Keychain entries this run created or changed are put back. Root-owned configs are skipped.
+    static func migrate(_ tunnels: [Tunnel], intoKeychain: Bool) -> (moved: [String], problems: [String]) {
+        var plan: [(t: Tunnel, original: Data, newText: String)] = [], problems: [String] = []
+        var keychainBefore: [(name: String, old: String?)] = []
         for t in tunnels where !t.path.hasPrefix("/etc/") {
-            guard let data = FileManager.default.contents(atPath: t.path) else { continue }
+            guard let data = FileManager.default.contents(atPath: t.path) else { problems.append("\(t.name): can't read \(t.path)"); continue }
             let text = String(decoding: data, as: UTF8.self)
-            let newText: String
             if intoKeychain {
                 guard !isStripped(text), let (stripped, key) = strip(text) else { continue }
+                keychainBefore.append((t.name, load(t.name)))
                 guard save(t.name, key: key) else { problems.append("\(t.name): couldn't save its key in the Keychain"); continue }
-                newText = stripped
+                plan.append((t, data, stripped))
             } else {
                 guard isStripped(text) else { continue }
                 guard let key = load(t.name) else { problems.append("\(t.name): key not found in the Keychain"); continue }
-                newText = merge(text, key: key)
+                plan.append((t, data, merge(text, key: key)))
             }
-            let tmp = (t.path as NSString).deletingLastPathComponent + "/.\(t.name).\(UUID().uuidString).tmp"
-            guard FileManager.default.createFile(atPath: tmp, contents: Data(newText.utf8), attributes: [.posixPermissions: 0o600]),
-                  rename(tmp, t.path) == 0 else {
-                try? FileManager.default.removeItem(atPath: tmp)
-                problems.append("\(t.name): couldn't rewrite \(t.path)")
-                continue
-            }
-            if HookApproval.isApproved(data) { HookApproval.approve(Data(newText.utf8)) }
-            if !intoKeychain { delete(t.name) }
         }
-        return problems
+        func write(_ path: String, _ data: Data, _ name: String) -> Bool {
+            let tmp = (path as NSString).deletingLastPathComponent + "/.\(name).\(UUID().uuidString).tmp"
+            guard FileManager.default.createFile(atPath: tmp, contents: data, attributes: [.posixPermissions: 0o600]), rename(tmp, path) == 0 else {
+                try? FileManager.default.removeItem(atPath: tmp); return false
+            }
+            return true
+        }
+        func rollback(_ written: [(t: Tunnel, original: Data, newText: String)]) {
+            for w in written where !write(w.t.path, w.original, w.t.name) { problems.append("\(w.t.name): couldn't restore \(w.t.path)") }
+            for k in keychainBefore { if let old = k.old { _ = save(k.name, key: old) } else { delete(k.name) } }
+        }
+        guard problems.isEmpty else { rollback([]); return ([], problems) }
+        var written: [(t: Tunnel, original: Data, newText: String)] = []
+        for p in plan {
+            guard write(p.t.path, Data(p.newText.utf8), p.t.name) else {
+                problems.append("\(p.t.name): couldn't rewrite \(p.t.path); nothing was changed")
+                rollback(written)
+                return ([], problems)
+            }
+            written.append(p)
+        }
+        for p in plan {
+            if HookApproval.isApproved(p.original) { HookApproval.approve(Data(p.newText.utf8)) }
+            if !intoKeychain { delete(p.t.name) }
+        }
+        return (plan.map(\.t.name), [])
+    }
+
+    /// Where each config's private key lives, for `wgtoggle keys` and the menu.
+    static func storage(_ t: Tunnel) -> String {
+        if t.path.hasPrefix("/etc/") { return "root-owned config (only root can read it; the Keychain isn't used)" }
+        guard let text = try? String(contentsOfFile: t.path, encoding: .utf8) else { return "unreadable" }
+        if isStripped(text) { return load(t.name) == nil ? "Keychain (key MISSING)" : "Keychain" }
+        return "config file"
     }
 }

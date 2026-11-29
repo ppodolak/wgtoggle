@@ -60,8 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 // pf rules don't survive a reboot: re-arm the kill switch (silently with the helper, else ask).
                 if !KillSwitch.tunnels.isEmpty && !KillSwitch.isActive {
-                    if v >= 9 { _ = try? KillSwitch.apply(asRoot: { _ in "" }) }
-                    else { DispatchQueue.main.async { Notify.post(title: "Kill switch is off since restart", body: "Menu → Kill Switch → Turn On Again.") } }
+                    if v >= 13 { _ = try? KillSwitch.apply(asRoot: { _ in "" }) }
+                    else { DispatchQueue.main.async { Notify.post(title: "Kill switch is off", body: v >= 9 ? "Update the passwordless helper, then Menu → Kill Switch → Turn On Again." : "Menu → Kill Switch → Turn On Again.") } }
                 }
                 // After a crash or reboot, resolvers of tunnels that aren't running anymore can be left behind.
                 // v7+ takes the system-wide root lock, so this can't overlap a connect or an install.

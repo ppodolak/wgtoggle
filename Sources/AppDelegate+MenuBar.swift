@@ -96,10 +96,10 @@ extension AppDelegate {
             }))
         }
         if !tunnels.isEmpty {
-            var ks: [NSMenuItem] = [disabled(KillSwitch.isActive ? "On: blocks these tunnels' networks while they're down"
-                                                                  : "Block a tunnel's networks while it's down")]
+            var ks: [NSMenuItem] = [disabled(KillSwitch.isActive ? "On: protected traffic leaves only through its own tunnel"
+                                                                  : "Traffic for a tunnel only through that tunnel")]
             ks += tunnels.map { t in
-                let mi = item(t.name, #selector(toggleKillSwitch(_:)))
+                let mi = item("\(t.name) (\(KillSwitch.kind(t)))", #selector(toggleKillSwitch(_:)))
                 mi.representedObject = t.name
                 mi.state = KillSwitch.tunnels.contains(t.name) ? .on : .off
                 return mi

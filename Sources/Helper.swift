@@ -55,9 +55,10 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 12 ;;
+      version) echo 13 ;;
       dns-repair)
-        exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c \#(shellQuote(SplitDNS.repairScript())) ;;
+        # split-DNS resolvers, then global DNS (a config's DNS =) left behind by a crash or reboot
+        exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c '/bin/bash -c "$1"; "$0" wgcore dns-repair' "$H/wgtoggle-root" \#(shellQuote(SplitDNS.repairScript())) ;;
       up|down)
         check_conf
         if [[ "$cmd" == up ]]; then exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/wgtoggle-root" wgcore up "$conf" "$name" "$H/wireguard-go"; fi
@@ -83,14 +84,18 @@ enum Helper {
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash "$H/ovpn-launch" "$name" "$u" "$conf" "$H/openvpn" "$dns" ;;
       hop-route)
         # Multi-hop: host route for a VPN server through another tunnel's interface (no IFACE = remove).
+        # same system-wide lock as every other route change (the background monitors take it too)
+        if [[ -z "${WGT_LOCKED:-}" ]]; then WGT_LOCKED=1 exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash "$0" "$@"; fi
         ip="${2:-}"; ifc="${3:-}"
         [[ "$ip" =~ ^[0-9a-fA-F.:]+$ ]] || { echo "invalid address" >&2; exit 2; }
         [[ -z "$ifc" || "$ifc" =~ ^utun[0-9]+$ ]] || { echo "invalid interface" >&2; exit 2; }
         fam=""; [[ "$ip" == *:* ]] && fam="-inet6"
         /sbin/route -n delete $fam -host "$ip" > /dev/null 2>&1 || true
         if [[ -n "$ifc" ]]; then /sbin/route -n add $fam -host "$ip" -interface "$ifc"; fi ;;
+      killswitch-status)
+        exec /bin/bash "$H/killswitch.sh" --status ;;
       killswitch)
-        # Per-tunnel kill switch: every argument must be a network (validated again by the script).
+        # Per-tunnel kill switch: every argument is a rule token (validated by the script).
         shift
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash "$H/killswitch.sh" "$@" ;;
       ovpn-down)
@@ -104,7 +109,7 @@ enum Helper {
       status)
         # name iface latest-handshake rx tx, peer lines, end N (no keys are printed)
         exec "$H/wgtoggle-root" wgcore status ;;   # completeness marker: number of tunnel lines above
-      *) echo "usage: wgtoggle-helper up|down|meta|ovpn-up|ovpn-down|ovpn-kill NAME | status | dns-repair | version" >&2; exit 2 ;;
+      *) echo "usage: wgtoggle-helper up|down|meta|ovpn-up|ovpn-down|ovpn-kill NAME | killswitch TOKEN… | killswitch-status | status | dns-repair | version" >&2; exit 2 ;;
     esac
     """#
 
@@ -304,7 +309,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 12
+    static let currentVersion = 13
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false
