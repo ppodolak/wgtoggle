@@ -122,6 +122,41 @@ enum Hops {
         }
     }
 
+    /// Servers with how they're reached (pure, tested): WireGuard endpoints are UDP; OpenVPN `remote host
+    /// [port] [proto]`, falling back to the config's `port`/`proto` (1194/udp).
+    static func endpoints(_ conf: String) -> [(proto: String, port: Int, host: String)] {
+        if OpenVPN.isConfig(conf) {
+            let d = OpenVPN.directives(conf)
+            func proto(_ p: String?) -> String { (p ?? "udp").lowercased().hasPrefix("tcp") ? "tcp" : "udp" }
+            let defPort = d.last { $0[0] == "port" && $0.count > 1 }.flatMap { Int($0[1]) } ?? 1194
+            let defProto = proto(d.last { $0[0] == "proto" && $0.count > 1 }?[1])
+            return d.filter { $0[0] == "remote" && $0.count > 1 }.map { r in
+                (r.count > 3 ? proto(r[3]) : defProto, r.count > 2 ? Int(r[2]) ?? defPort : defPort, r[1])
+            }
+        }
+        return confValues(conf, key: "endpoint").compactMap { e in
+            WGCore.splitEndpoint(e.trimmingCharacters(in: .whitespaces)).map { ("udp", $0.port, $0.host) }
+        }
+    }
+
+    static func resolveAll(_ host: String) -> [String] {
+        var hints = addrinfo(ai_flags: 0, ai_family: AF_UNSPEC, ai_socktype: SOCK_DGRAM, ai_protocol: 0,
+                             ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &res) == 0 else { return [] }
+        defer { freeaddrinfo(res) }
+        var ips: [String] = [], p = res
+        while let ai = p {
+            var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(ai.pointee.ai_addr, ai.pointee.ai_addrlen, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                let ip = String(cString: buf)
+                if !ips.contains(ip) { ips.append(ip) }
+            }
+            p = ai.pointee.ai_next
+        }
+        return ips
+    }
+
     /// Resolved server addresses; loopback and link-local are never re-routed.
     static func endpointIPs(_ t: Tunnel) -> [String] {
         guard let conf = configText(t) else { return [] }

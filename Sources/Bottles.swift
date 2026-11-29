@@ -1,0 +1,134 @@
+import CryptoKit
+import Foundation
+
+// MARK: - Verified tool copies for the helper
+//
+// The passwordless helper runs wireguard-go and openvpn as root. Instead of copying them out of the local
+// Homebrew folder (which anything running as the user can change), the installer takes them from Homebrew's
+// official bottles: the bottle's SHA-256 comes from Homebrew's API over HTTPS, the bottle itself from Homebrew's
+// package registry, and it must match. Libraries openvpn links come from their own formulas' bottles the same
+// way. The result is recorded in PROVENANCE next to the copies (`wgtoggle version` shows it).
+
+enum Bottles {
+    struct Fetched { let formula: String, version: String, sha256: String, tag: String, root: URL }
+
+    /// Bottle tags for this Mac, best first (Homebrew falls back to bottles built for older macOS too).
+    static func osTags(major: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion, arm: Bool = isARM) -> [String] {
+        let names: [(Int, String)] = [(26, "tahoe"), (15, "sequoia"), (14, "sonoma"), (13, "ventura")]
+        return names.filter { $0.0 <= major }.map { (arm ? "arm64_" : "") + $0.1 } + ["all"]
+    }
+
+    static var isARM: Bool {
+        var v: Int32 = 0, size = MemoryLayout<Int32>.size
+        return sysctlbyname("hw.optional.arm64", &v, &size, nil, 0) == 0 && v == 1
+    }
+
+    static func get(_ url: URL, headers: [String: String] = [:]) throws -> Data {
+        var req = URLRequest(url: url, timeoutInterval: 60)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let box = LockedBox<Result<Data, Error>>(), done = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let err { box.set(.failure(err)) }
+            else if let h = resp as? HTTPURLResponse, h.statusCode != 200 { box.set(.failure(wgErr("\(url.host ?? "") answered HTTP \(h.statusCode)"))) }
+            else { box.set(.success(data ?? Data())) }
+            done.signal()
+        }.resume()
+        guard done.wait(timeout: .now() + 120) == .success, let r = box.get() else { throw wgErr("download timed out: \(url)") }
+        return try r.get()
+    }
+
+    /// The bottle for `formula`, verified against the SHA-256 Homebrew's API publishes, unpacked under `work`.
+    static func fetch(_ formula: String, into work: URL) throws -> Fetched {
+        guard formula.range(of: "^[a-z0-9@._+-]+$", options: .regularExpression) != nil,
+              let api = URL(string: "https://formulae.brew.sh/api/formula/\(formula).json") else { throw wgErr("bad formula name \(formula)") }
+        guard let info = try JSONSerialization.jsonObject(with: get(api)) as? [String: Any],
+              let files = ((info["bottle"] as? [String: Any])?["stable"] as? [String: Any])?["files"] as? [String: [String: Any]],
+              let tag = osTags().first(where: { files[$0] != nil }), let file = files[tag],
+              let urlString = file["url"] as? String, let url = URL(string: urlString), url.scheme == "https",
+              let sha = file["sha256"] as? String, sha.count == 64 else { throw wgErr("no bottle of \(formula) for this Mac") }
+        let data = try get(url, headers: ["Authorization": "Bearer QQ=="])   // anonymous access to Homebrew's registry
+        let got = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard got == sha else { throw wgErr("\(formula) bottle doesn't match its published SHA-256 (got \(got))") }
+        let dir = work.appendingPathComponent("b-\(formula)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tar = dir.appendingPathComponent("bottle.tar.gz")
+        try data.write(to: tar)
+        let x = WGCore.exec(["/usr/bin/tar", "-xzf", tar.path, "-C", dir.path])
+        guard x.status == 0 else { throw wgErr("can't unpack the \(formula) bottle: \(x.out)") }
+        // <formula>/<version>[_<revision>]/…: the one folder inside
+        let vers = (try? FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent(formula).path))?.filter { !$0.hasPrefix(".") } ?? []
+        guard vers.count == 1 else { throw wgErr("unexpected layout in the \(formula) bottle") }
+        return Fetched(formula: formula, version: vers[0], sha256: sha, tag: tag, root: dir.appendingPathComponent(formula).appendingPathComponent(vers[0]))
+    }
+
+    /// Homebrew placeholders in a bottle's load commands: (formula, library file name).
+    static func homebrewDependency(_ loadPath: String) -> (formula: String, lib: String)? {
+        let parts = loadPath.split(separator: "/").map(String.init)
+        guard let first = parts.first, let libIdx = parts.lastIndex(of: "lib"), libIdx + 1 < parts.count else { return nil }
+        if first == "@@HOMEBREW_PREFIX@@", parts.count > 2, parts[1] == "opt" { return (parts[2], parts[libIdx + 1]) }
+        if first == "@@HOMEBREW_CELLAR@@", parts.count > 1 { return (parts[1], parts[libIdx + 1]) }
+        return nil
+    }
+
+    static func copyResolved(_ src: URL, to dest: String) throws {
+        let real = src.resolvingSymlinksInPath()
+        try? FileManager.default.removeItem(atPath: dest)
+        try FileManager.default.copyItem(at: real, to: URL(fileURLWithPath: dest))
+        chmod(dest, 0o755)
+    }
+
+    /// Puts verified wireguard-go (and openvpn with its libraries) into `dest`; returns the provenance record.
+    static func install(into dest: String, openvpn: Bool) throws -> String {
+        let work = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("wgtoggle-bottles-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: work) }
+        var fetched: [String: Fetched] = [:]
+        func bottle(_ f: String) throws -> Fetched {
+            if let b = fetched[f] { return b }
+            let b = try fetch(f, into: work); fetched[f] = b; return b
+        }
+        try copyResolved(try bottle("wireguard-go").root.appendingPathComponent("bin/wireguard-go"), to: "\(dest)/wireguard-go")
+        if openvpn {
+            try copyResolved(try bottle("openvpn").root.appendingPathComponent("sbin/openvpn"), to: "\(dest)/openvpn")
+            try FileManager.default.createDirectory(atPath: "\(dest)/lib", withIntermediateDirectories: true)
+            var changed = true
+            while changed {
+                changed = false
+                let libs = ((try? FileManager.default.contentsOfDirectory(atPath: "\(dest)/lib")) ?? []).map { "\(dest)/lib/\($0)" }
+                for f in ["\(dest)/openvpn"] + libs {
+                    let deps = WGCore.exec(["/usr/bin/otool", "-L", f]).out.split(separator: "\n").dropFirst()
+                        .compactMap { $0.trimmingCharacters(in: .whitespaces).split(separator: " ").first.map(String.init) }
+                    for dep in deps {
+                        guard let (formula, lib) = homebrewDependency(dep) else { continue }
+                        let target = "\(dest)/lib/\(lib)"
+                        if !FileManager.default.fileExists(atPath: target) {
+                            try copyResolved(try bottle(formula).root.appendingPathComponent("lib/\(lib)"), to: target)
+                            changed = true
+                        }
+                        let ref = f.hasPrefix("\(dest)/lib/") ? "@loader_path/\(lib)" : "@loader_path/lib/\(lib)"
+                        _ = WGCore.exec(["/usr/bin/install_name_tool", "-change", dep, ref, f])
+                    }
+                }
+            }
+            for l in ((try? FileManager.default.contentsOfDirectory(atPath: "\(dest)/lib")) ?? []) {
+                _ = WGCore.exec(["/usr/bin/install_name_tool", "-id", "@loader_path/\(l)", "\(dest)/lib/\(l)"])
+            }
+        }
+        let record = ["source: Homebrew bottles, SHA-256 checked against formulae.brew.sh on \(ISO8601DateFormatter().string(from: Date()))"]
+            + fetched.values.sorted { $0.formula < $1.formula }.map { "\($0.formula) \($0.version) \($0.tag) sha256:\($0.sha256)" }
+        return record.joined(separator: "\n") + "\n"
+    }
+
+    /// `WGToggle bottles DEST [--openvpn]` (run by the root installer).
+    static func main(_ args: [String]) -> Int32 {
+        guard let dest = args.first else { fputs("usage: bottles DEST [--openvpn]\n", stderr); return 2 }
+        do {
+            let rec = try install(into: dest, openvpn: args.contains("--openvpn"))
+            try rec.write(toFile: "\(dest)/PROVENANCE", atomically: true, encoding: .utf8)
+            print(rec, terminator: "")
+            return 0
+        } catch {
+            fputs("\(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+}

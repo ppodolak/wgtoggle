@@ -61,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 // pf rules don't survive a reboot: re-arm the kill switch (silently with the helper, else ask).
                 if !KillSwitch.tunnels.isEmpty && !KillSwitch.isActive {
-                    if v >= 15 { _ = try? KillSwitch.apply(asRoot: { _ in "" }) }
+                    if v >= 16 { _ = try? KillSwitch.apply(asRoot: { _ in "" }) }
                     else { DispatchQueue.main.async { Notify.post(title: "Kill switch is off", body: v >= 9 ? "Update the passwordless helper, then Menu → Kill Switch → Turn On Again." : "Menu → Kill Switch → Turn On Again.") } }
                 }
                 // After a crash or reboot, resolvers of tunnels that aren't running anymore can be left behind.

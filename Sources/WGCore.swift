@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SystemConfiguration
 
 // MARK: - WireGuard without wg-quick
 //
@@ -716,14 +717,18 @@ enum GlobalDNS {
     nonisolated(unsafe) static var networksetup = "/usr/sbin/networksetup"       // tests use a fake
     static var path: String { dir + "/state.json" }
 
-    struct Saved: Codable, Equatable { var servers: [String]; var search: [String] }
+    struct Saved: Codable, Equatable { var servers: [String]; var search: [String]; var name: String? = nil
+        static func == (a: Saved, b: Saved) -> Bool { a.servers == b.servers && a.search == b.search }
+    }
     struct Owner: Codable { var name: String; var iface: String; var servers: [String]; var search: [String] }
+    /// `original` is keyed by the network service's ID (stable when a service is renamed); 1.18/1.19 used names.
     struct Store: Codable { var original: [String: Saved] = [:]; var owners: [Owner] = [] }
 
     enum Loaded { case missing, ok(Store), damaged }
 
     static func load() -> Loaded {
-        guard let d = FileManager.default.contents(atPath: path) else { return .missing }
+        guard FileManager.default.fileExists(atPath: path) else { return .missing }
+        guard let d = FileManager.default.contents(atPath: path) else { return .damaged }   // there but unreadable
         return (try? JSONDecoder().decode(Store.self, from: d)).map(Loaded.ok) ?? .damaged
     }
 
@@ -736,9 +741,19 @@ enum GlobalDNS {
               rename(tmp, path) == 0 else { throw wgErr("can't write \(path)") }
     }
 
-    static func services() -> [String] {
-        WGCore.exec([networksetup, "-listallnetworkservices"]).out.split(separator: "\n").dropFirst()
-            .map { String($0.hasPrefix("*") ? $0.dropFirst() : $0) }
+    /// Network services as (stable ID, current name), from SystemConfiguration (tests replace it).
+    nonisolated(unsafe) static var listServices: () -> [(id: String, name: String)] = {
+        guard let prefs = SCPreferencesCreate(nil, "WGToggle" as CFString, nil),
+              let all = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService] else { return [] }
+        return all.compactMap { s in
+            guard let id = SCNetworkServiceGetServiceID(s) as String?, let n = SCNetworkServiceGetName(s) as String? else { return nil }
+            return (id, n)
+        }
+    }
+
+    /// Current name of a saved service: by ID, or (stores from 1.18/1.19) by name.
+    static func name(for key: String, in svcs: [(id: String, name: String)]) -> String? {
+        svcs.first { $0.id == key }?.name ?? svcs.first { $0.name == key }?.name
     }
 
     /// One line per value; macOS's "There aren't any …" means none ("Empty", which is also how it's written back).
@@ -764,31 +779,39 @@ enum GlobalDNS {
         return current(svc) == Saved(servers: servers, search: search)
     }
 
-    static func live(_ o: Owner) -> Bool { WGCore.iface(o.name) == o.iface }
+    /// An owner whose tunnel is still running (tests replace it).
+    nonisolated(unsafe) static var isLive: (Owner) -> Bool = { WGCore.iface($0.name) == $0.iface }
+    static func live(_ o: Owner) -> Bool { isLive(o) }
 
     /// Applies the newest live owner to every backed-up service, or restores the originals when none is left.
     /// Throws if a restore didn't take (the backup is kept for the next attempt).
     static func settle(_ st: inout Store) throws {
         st.owners.removeAll { !live($0) }
+        let svcs = listServices()
         guard let top = st.owners.last else {
-            let failed = st.original.filter { !set($0.key, $0.value) }.map(\.key).sorted()
+            var failed: [String] = []
+            for (key, saved) in st.original {
+                guard let n = name(for: key, in: svcs) else { st.original[key] = nil; continue }   // service deleted
+                if set(n, saved) { st.original[key] = nil } else { failed.append(n) }
+            }
             guard failed.isEmpty else {
-                try save(st)
-                throw wgErr("couldn't restore DNS for \(failed.joined(separator: ", ")); the backup is kept, `wgtoggle dns repair` retries")
+                try save(st)   // only what's left to restore
+                throw wgErr("couldn't restore DNS for \(failed.sorted().joined(separator: ", ")); the backup is kept, `wgtoggle dns repair` retries")
             }
             try? FileManager.default.removeItem(atPath: path)
             return
         }
         backUpNewServices(&st)
         try save(st)
-        let failed = st.original.keys.filter { !set($0, Saved(servers: top.servers, search: top.search)) }.sorted()
-        if !failed.isEmpty { print("[!] couldn't set DNS for \(failed.joined(separator: ", "))") }
+        let failed = st.original.keys.compactMap { name(for: $0, in: svcs) }.filter { !set($0, Saved(servers: top.servers, search: top.search)) }.sorted()
+        if !failed.isEmpty { throw wgErr("couldn't set the tunnel's DNS for \(failed.joined(separator: ", "))") }
     }
 
     /// Services seen for the first time get their settings saved; one whose settings can't be read isn't touched.
     static func backUpNewServices(_ st: inout Store) {
-        for svc in services() where st.original[svc] == nil {
-            if let c = current(svc) { st.original[svc] = c } else { print("[!] can't read DNS settings of \(svc); leaving it alone") }
+        for svc in listServices() where st.original[svc.id] == nil && st.original[svc.name] == nil {
+            if var c = current(svc.name) { c.name = svc.name; st.original[svc.id] = c }
+            else { print("[!] can't read DNS settings of \(svc.name); leaving it alone") }
         }
     }
 

@@ -215,6 +215,10 @@ extension AppDelegate {
               let t = listTunnels().first(where: { $0.path == path }) else { return }
         guard confirm("Delete tunnel \(t.name)?\n\(path)", button: "Delete") else { return }
         Log.info("remove: \(t.name) (\(path))")
+        if KillSwitch.tunnels.contains(t.name) {   // a removed tunnel stops being protected (on purpose, unlike a missing config)
+            KillSwitch.tunnels.remove(t.name)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { self.reapplyKillSwitch() } }
+        }
         if t.isOpenVPN {
             // Stopping can take seconds and talks to the login in progress: never on the main thread.
             DispatchQueue.global(qos: .userInitiated).async {

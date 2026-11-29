@@ -23,6 +23,21 @@ enum KillSwitch {
     static let anchor = "com.apple/wgtoggle"
     /// Written by root when rules are loaded; /var/run is cleared at boot, so it also says "active since boot".
     static let stateFile = "/var/run/wgtoggle-killswitch"
+    /// Boot-time enforcement (passwordless mode): a root LaunchDaemon loads the "everything down" form of the
+    /// last policy at startup, before anyone logs in. The policy it loads lives in `bootFile` (root-only).
+    static let bootPlist = "/Library/LaunchDaemons/com.wgtoggle.killswitch.plist"
+    static let bootFile = "/var/db/wgtoggle-killswitch.boot"
+    static var bootEnabled: Bool { FileManager.default.fileExists(atPath: bootPlist) }
+
+    static let bootPlistText = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+          <key>Label</key><string>com.wgtoggle.killswitch</string>
+          <key>ProgramArguments</key><array><string>/bin/bash</string><string>\(Helper.dir)/killswitch.sh</string><string>--boot</string></array>
+          <key>RunAtLoad</key><true/>
+        </dict></plist>
+        """
 
     static var tunnels: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: key) ?? []) }
@@ -58,12 +73,13 @@ enum KillSwitch {
 
     /// Rule tokens for the root script, most specific network first so a broader tunnel's pass rule can't let a
     /// narrower tunnel's traffic out:
-    ///   allow:IP        a VPN server (any tunnel's), always reachable
+    ///   srv:P:PORT:IP   a VPN server (any tunnel's): only its protocol (udp/tcp) and port
+    ///   allow:NET       an exception you added
     ///   net:NET[@IFACE] NET only through IFACE (no IFACE: the tunnel is down, NET is blocked)
     ///   full[@IFACE]    everything only through IFACE
     ///   lan             (standard mode) the local network stays reachable outside a full tunnel
     ///   dns:IP          a resolver a full tunnel that's down may use
-    static func tokens(for chosen: [(tunnel: Tunnel, routes: [String], iface: String?)], servers: [String],
+    static func tokens(for chosen: [(tunnel: Tunnel, routes: [String], iface: String?)], servers: [(proto: String, port: Int, ip: String)],
                        exceptions: [String] = [], resolvers: [String] = [], strict: Bool = false) throws -> [String] {
         var nets: [(net: String, bits: Int, iface: String?)] = [], full: [String] = []
         for c in chosen {
@@ -79,7 +95,7 @@ enum KillSwitch {
             let names = chosen.filter { $0.routes.contains { parseCIDR($0).map(isFull) ?? false } }.map(\.tunnel.name)
             throw PolicyError(errorDescription: "only one full tunnel can be protected (\(names.joined(separator: ", "))): otherwise one would carry the other's traffic when it's down")
         }
-        let allow = Array(Set(servers + exceptions)).sorted().map { "allow:\($0)" }
+        let allow = Array(Set(servers.map { "srv:\($0.proto):\($0.port):\($0.ip)" })).sorted() + Array(Set(exceptions)).sorted().map { "allow:\($0)" }
         // most specific first; for the same network, a tunnel that's up (pass) before the block
         let netTokens = nets.sorted { a, b in
             if a.bits != b.bits { return a.bits > b.bits }
@@ -99,12 +115,21 @@ enum KillSwitch {
         set -euo pipefail
         A=\#(anchor); STATE=\#(stateFile); TOKEN=/var/db/wgtoggle-pf.token
         if [ "${1:-}" = "--status" ]; then
-          [ -s "$STATE" ] || { echo "off"; exit 3; }
-          /sbin/pfctl -s info 2>/dev/null | grep -q "Status: Enabled" || { echo "pf is disabled"; exit 3; }
-          /sbin/pfctl -s rules 2>/dev/null | grep -q '^anchor "com.apple/\*"' || { echo "pf doesn't evaluate the com.apple anchors"; exit 3; }
-          now=$(/sbin/pfctl -a "$A" -s rules 2>/dev/null | /usr/bin/shasum -a 256 | cut -c1-64)
-          [ "$now" = "$(cat "$STATE.sum" 2>/dev/null)" ] || { echo "rules differ from what was loaded"; exit 3; }
-          echo "intact"; exit 0
+          # one line "state=…" (always exit 0): off | pf-disabled | anchor-not-evaluated | rules-missing | rules-modified | enforced
+          [ -s "$STATE" ] || { echo "state=off"; exit 0; }
+          /sbin/pfctl -s info 2>/dev/null | grep -q "Status: Enabled" || { echo "state=pf-disabled"; exit 0; }
+          /sbin/pfctl -s rules 2>/dev/null | grep -q '^anchor "com.apple/\*"' || { echo "state=anchor-not-evaluated"; exit 0; }
+          live=$(/sbin/pfctl -a "$A" -s rules 2>/dev/null)
+          [ -n "$live" ] || { echo "state=rules-missing"; exit 0; }
+          [ "$(printf '%s\n' "$live" | /usr/bin/shasum -a 256 | cut -c1-64)" = "$(cat "$STATE.sum" 2>/dev/null)" ] || { echo "state=rules-modified"; exit 0; }
+          echo "state=enforced"; exit 0
+        fi
+        BOOT=\#(bootFile)
+        # at startup (LaunchDaemon): the saved policy, every tunnel treated as down
+        if [ "${1:-}" = "--boot" ]; then
+          [ -s "$BOOT" ] || exit 0
+          set -- $(cat "$BOOT")
+          [ $# -gt 0 ] || exit 0
         fi
         print_only=0; if [ "${1:-}" = "--print" ]; then print_only=1; shift; fi
         v4='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; v6='^[0-9a-fA-F:]+$'; ifre='^utun[0-9]+$'
@@ -116,6 +141,11 @@ enum KillSwitch {
               if [[ "$a" =~ $v4 ]]; then allow="$allow"$'\n'"pass out quick inet from any to $ip no state"
               elif [[ "$a" =~ $v6 ]]; then allow="$allow"$'\n'"pass out quick inet6 from any to $ip no state"
               else echo "invalid address: $t" >&2; exit 2; fi ;;
+            srv:*) rest="${t#srv:}"; p="${rest%%:*}"; rest="${rest#*:}"; port="${rest%%:*}"; ip="${rest#*:}"
+              [[ "$p" == udp || "$p" == tcp ]] && [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || { echo "invalid server: $t" >&2; exit 2; }
+              if [[ "$ip" =~ $v4 ]]; then allow="$allow"$'\n'"pass out quick inet proto $p from any to $ip port $port no state"
+              elif [[ "$ip" =~ $v6 ]]; then allow="$allow"$'\n'"pass out quick inet6 proto $p from any to $ip port $port no state"
+              else echo "invalid server: $t" >&2; exit 2; fi ;;
             dns:*) ip="${t#dns:}"
               [[ "$ip" =~ $v4 || "$ip" =~ $v6 ]] || { echo "invalid resolver: $t" >&2; exit 2; }
               dns="$dns $ip" ;;
@@ -137,6 +167,7 @@ enum KillSwitch {
           /sbin/pfctl -q -a "$A" -F all 2>/dev/null || true
           if [ -s "$TOKEN" ]; then /sbin/pfctl -q -X "$(cat "$TOKEN")" 2>/dev/null || true; fi
           rm -f "$TOKEN" "$STATE" "$STATE.sum"
+          if [ -f \#(bootPlist) ]; then : > "$BOOT"; fi   # nothing to protect at startup either
           echo "kill switch off"; exit 0
         fi
         rules_text() {
@@ -146,9 +177,9 @@ enum KillSwitch {
           if [ -n "$full_up" ] || [ $full_down = 1 ]; then
             for i in $full_up; do echo "pass out quick on $i all no state"; done
             echo "pass out quick inet proto udp from any port 68 to any port 67 no state"
-            echo "pass out quick inet6 proto udp from any port 546 to any port 547 no state"
-            echo "pass out quick inet6 proto icmp6 all no state"
-            echo "pass out quick inet6 from any to ff02::/16 no state"
+            echo "pass out quick inet6 proto udp from fe80::/10 port 546 to ff02::1:2 port 547 no state"
+            # IPv6 neighbour discovery and router solicitation only (not ping or anything else over ICMPv6)
+            echo "pass out quick inet6 proto icmp6 from any to { fe80::/10 ff02::/16 } icmp6-type { neighbrsol neighbradv routersol } no state"
             if [ $lan = 1 ]; then
               echo "pass out quick inet from any to { 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 224.0.0.0/4 255.255.255.255 } no state"
               echo "pass out quick inet6 from any to { fe80::/10 fc00::/7 ff00::/8 } no state"
@@ -165,9 +196,13 @@ enum KillSwitch {
           /sbin/pfctl -E 2>&1 | sed -n 's/.*Token : //p' > "$TOKEN"
         fi
         printf '%s\n' "$@" > "$STATE"; chmod 644 "$STATE"
+        # boot-time enforcement on: keep its policy in step (interfaces dropped: at startup every tunnel is down)
+        if [ -f \#(bootPlist) ]; then
+          for t in "$@"; do echo "${t%@utun*}"; done | sort -u > "$BOOT.tmp" && chmod 600 "$BOOT.tmp" && mv "$BOOT.tmp" "$BOOT"
+        fi
         n=$(/sbin/pfctl -a "$A" -s rules 2>/dev/null | grep -c . || true)
         [ "$n" -gt 0 ] || { echo "pf didn't take the rules" >&2; exit 1; }
-        /sbin/pfctl -a "$A" -s rules 2>/dev/null | /usr/bin/shasum -a 256 | cut -c1-64 > "$STATE.sum"; chmod 644 "$STATE.sum"
+        printf '%s\n' "$(/sbin/pfctl -a "$A" -s rules 2>/dev/null)" | /usr/bin/shasum -a 256 | cut -c1-64 > "$STATE.sum"; chmod 644 "$STATE.sum"
         # connections opened before the rules existed: cut the ones to protected networks (others are left alone)
         for k in $kill; do /sbin/pfctl -q -k "${k%@*}" -k "${k#*@}" 2>/dev/null || true; done
         echo "kill switch on ($n rules): $*"
@@ -190,7 +225,10 @@ enum KillSwitch {
         let all = listTunnels()
         var chosen: [(tunnel: Tunnel, routes: [String], iface: String?)] = []
         for name in tunnels.sorted() {
-            guard let t = all.first(where: { $0.name == name }) else { continue }   // deleted: nothing left to protect
+            guard let t = all.first(where: { $0.name == name }) else {
+                // removing a tunnel takes it off the list first; one that just isn't found (moved, unmounted) keeps its rules
+                throw PolicyError(errorDescription: "\(name) is protected but its config wasn't found, so the kill switch rules were left as they are")
+            }
             guard let text = configText(t) else {
                 throw PolicyError(errorDescription: "can't read \(name)'s config, so the kill switch rules were left as they are")
             }
@@ -199,7 +237,11 @@ enum KillSwitch {
             chosen.append((t, tunnelRoutes(text), iface))
         }
         guard !chosen.isEmpty else { return [] }
-        return try tokens(for: chosen, servers: all.flatMap(Hops.endpointIPs), exceptions: exceptions, resolvers: resolvers, strict: strict)
+        let servers = all.flatMap { t -> [(proto: String, port: Int, ip: String)] in
+            guard let c = configText(t) else { return [] }
+            return Hops.endpoints(c).flatMap { e in Hops.resolveAll(e.host).map { (e.proto, e.port, $0) } }
+        }
+        return try tokens(for: chosen, servers: servers, exceptions: exceptions, resolvers: resolvers, strict: strict)
     }
 
     /// Loads the rules for the currently chosen tunnels (or turns off). `asRoot` = admin prompt or sudo.
@@ -207,7 +249,7 @@ enum KillSwitch {
     static func apply(asRoot: (String) throws -> String) throws -> String {
         let t = try currentTokens()
         let out: String
-        if Helper.isInstalled && Helper.installedVersion >= 15 {
+        if Helper.isInstalled && Helper.installedVersion >= 16 {
             out = try Helper.run(["killswitch"] + t)
         } else {
             out = try asRoot(command(t))
@@ -222,17 +264,51 @@ enum KillSwitch {
         do { try apply(asRoot: asRoot) } catch { Log.error("kill switch: couldn't update the rules: \(error.localizedDescription)") }
     }
 
-    /// Helper only (no prompts): are the rules pf enforces still the ones they should be? Reloads them if pf was
-    /// disabled or flushed, or if they no longer match the tunnels' interfaces. Returns the problem it fixed, or nil.
+    /// What pf is really doing, as the root check reports it.
+    enum Enforcement: String {
+        case enforced, off, pfDisabled = "pf-disabled", anchorNotEvaluated = "anchor-not-evaluated"
+        case rulesMissing = "rules-missing", rulesModified = "rules-modified", unknown
+
+        var summary: String {
+            switch self {
+            case .enforced: return "enforced"
+            case .off: return "off"
+            case .pfDisabled: return "NOT enforced: pf is disabled"
+            case .anchorNotEvaluated: return "NOT enforced: pf doesn't evaluate WGToggle's rules"
+            case .rulesMissing: return "NOT enforced: the rules are gone"
+            case .rulesModified: return "NOT as loaded: the rules were changed"
+            case .unknown: return "unknown (checking needs passwordless mode or sudo)"
+            }
+        }
+    }
+
+    static func parseEnforcement(_ out: String) -> Enforcement {
+        out.split(separator: "\n").first { $0.hasPrefix("state=") }.flatMap { Enforcement(rawValue: String($0.dropFirst(6))) } ?? .unknown
+    }
+
+    /// Asks root (helper, no prompt) what's enforced; `.unknown` without the helper.
+    static func enforcement() -> Enforcement {
+        guard Helper.isInstalled, Helper.installedVersion >= 16, let out = try? Helper.run(["killswitch-status"]) else { return .unknown }
+        return parseEnforcement(out)
+    }
+
+    /// Last verified state, for the menu (updated by `verify`).
+    static let lastState = LockedBox<Enforcement>()
+
+    /// Helper only (no prompts): is pf enforcing exactly the rules it should? Reloads them when pf was disabled,
+    /// flushed or changed, or when they no longer match the tunnels' interfaces. Returns the problem it fixed.
     static func verify() -> String? {
-        guard !tunnels.isEmpty, Helper.isInstalled, Helper.installedVersion >= 15 else { return nil }
+        guard !tunnels.isEmpty, Helper.isInstalled, Helper.installedVersion >= 16 else { return nil }
         let want: [String]
         do { want = try currentTokens() } catch { return nil }   // can't tell what's right: leave the loaded rules alone
+        let state = enforcement()
+        lastState.set(state)
         var problem: String?
-        if (try? Helper.run(["killswitch-status"])) == nil { problem = "the rules pf enforces weren't the ones WGToggle loaded (pf disabled, flushed or changed)" }
+        if state != .enforced && state != .unknown { problem = state.summary }
         else if activeRules != want { problem = "rules didn't match the tunnels' interfaces" }
         guard let problem else { return nil }
         do { _ = try Helper.run(["killswitch"] + want) } catch { return "\(problem), and reloading failed: \(error.localizedDescription)" }
+        lastState.set(enforcement())
         return problem
     }
 }

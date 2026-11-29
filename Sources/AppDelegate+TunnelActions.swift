@@ -392,6 +392,12 @@ extension AppDelegate {
         reapplyKillSwitch()
     }
 
+    @objc func toggleKillSwitchBoot() {
+        let on = !KillSwitch.bootEnabled
+        if on && !confirm("Enforce the kill switch from startup?\n\nAfter a restart, protected networks (and, for a full tunnel, the internet) stay blocked until the tunnel connects, even before you log in.", button: "Enforce") { return }
+        runTask(what: "kill switch at startup", status: "Updating kill switch…") { try Helper.run(["killswitch-boot", on ? "on" : "off"]) }
+    }
+
     @objc func toggleKillSwitchStrict() {
         KillSwitch.strict.toggle()
         Log.info("kill switch strict mode: \(KillSwitch.strict)")

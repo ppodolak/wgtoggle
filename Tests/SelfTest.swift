@@ -2,6 +2,10 @@
 import AppKit
 import CoreImage
 
+// Installer tests copy this very binary as "wgtoggle-root" and call it with tool arguments ("bottles", "wgcore",
+// …). It must never run the suite again from there (that recursed without end): act as a tool that fails.
+if CommandLine.arguments.count > 1 { exit(1) }
+
 var failures = 0
 func check(_ cond: Bool, _ name: String) {
     print(cond ? "  ok   \(name)" : "  FAIL \(name)")
@@ -257,8 +261,8 @@ do {
     let ta = Tunnel(name: "a", path: dir + "/a.conf"), tb = Tunnel(name: "b", path: dir + "/b.ovpn")
     let ra = configText(ta).map(tunnelRoutes) ?? [], rb = configText(tb).map(tunnelRoutes) ?? []
     check(KillSwitch.kind(ta) == "full tunnel" && KillSwitch.kind(tb) == "private networks", "protection kind from what a tunnel routes")
-    let down = try! KillSwitch.tokens(for: [(ta, ra, nil), (tb, rb, nil)], servers: ["203.0.113.9"])
-    check(down == ["allow:203.0.113.9", "net:fd40::/48", "net:10.40.0.0/16", "net:10.41.0.0/16", "full", "lan"], "tokens: servers first, most specific first, full tunnel last (\(down))")
+    let down = try! KillSwitch.tokens(for: [(ta, ra, nil), (tb, rb, nil)], servers: [("udp", 51820, "203.0.113.9")])
+    check(down == ["srv:udp:51820:203.0.113.9", "net:fd40::/48", "net:10.40.0.0/16", "net:10.41.0.0/16", "full", "lan"], "tokens: servers first, most specific first, full tunnel last (\(down))")
     let strictT = try! KillSwitch.tokens(for: [(ta, ra, nil)], servers: [], exceptions: ["192.168.50.0/24"], resolvers: ["9.9.9.9"], strict: true)
     check(!strictT.contains("lan") && strictT.contains("allow:192.168.50.0/24") && strictT.contains("dns:9.9.9.9"), "strict mode: no LAN; exceptions and resolvers explicit (\(strictT))")
     let tc = Tunnel(name: "c", path: dir + "/a.conf")
@@ -276,14 +280,21 @@ do {
     check(nested == ["pass out quick on lo0 all no state", "block return out quick inet from any to 10.40.0.0/16",
                      "pass out quick on utun5 inet from any to 10.0.0.0/8 no state", "block return out quick inet from any to 10.0.0.0/8"],
           "pf rules: a down tunnel's network is blocked everywhere, even inside a broader tunnel (\(nested))")
-    let fullDown = ksPrint(["allow:203.0.113.9", "full", "lan", "dns:9.9.9.9"]).1
-    check(fullDown.contains("pass out quick inet from any to 203.0.113.9 no state") && fullDown.contains("to 9.9.9.9 port 53")
+    let fullDown = ksPrint(["srv:udp:51820:203.0.113.9", "full", "lan", "dns:9.9.9.9"]).1
+    check(fullDown.contains("pass out quick inet proto udp from any to 203.0.113.9 port 51820 no state") && fullDown.contains("to 9.9.9.9 port 53")
           && !fullDown.contains("to any port 53") && fullDown.contains("192.168.0.0/16") && fullDown.hasSuffix("block return out quick all\n")
           && !fullDown.contains(" on en"), "pf rules: full tunnel down: server, LAN and only the allowed resolver, on any interface")
     let fullStrict = ksPrint(["full"]).1
     check(!fullStrict.contains("192.168.0.0/16") && !fullStrict.contains("port 53 "), "pf rules: strict full tunnel: no LAN, no DNS")
     let fullUp = ksPrint(["full@utun9", "dns:9.9.9.9"]).1
     check(fullUp.contains("pass out quick on utun9 all no state") && !fullUp.contains("port 53"), "pf rules: full tunnel up allows only its interface (no DNS bypass)")
+    check(ksPrint(["full"]).1.contains("icmp6-type { neighbrsol neighbradv routersol }") && !ksPrint(["full"]).1.contains("proto icmp6 all"),
+          "ICMPv6 outside the tunnel: neighbour discovery only")
+    check(ksPrint(["srv:udp:0:1.2.3.4"]).0 == 2 && ksPrint(["srv:icmp:1:1.2.3.4"]).0 == 2 && ksPrint(["srv:tcp:443:2001:db8::1"]).0 == 0,
+          "server exceptions need a real protocol and port (IPv6 too)")
+    let ov = Hops.endpoints("client\nproto tcp-client\nport 443\nremote a.example\nremote b.example 1195 udp\n")
+    check(ov.map { "\($0.proto) \($0.port) \($0.host)" } == ["tcp 443 a.example", "udp 1195 b.example"]
+          && Hops.endpoints("[Peer]\nEndpoint = [2001:db8::1]:51820\n").map(\.port) == [51820], "server endpoints with protocol and port")
     check(!ksPrint(["net:10.0.0.0/8@utun5", "full@utun9", "lan", "allow:1.2.3.4"]).1.split(separator: "\n").contains { $0.hasPrefix("pass") && !$0.hasSuffix("no state") },
           "every pass rule is stateless (nothing it allowed outlives a policy change)")
     check(ksPrint(["dns:1.2.3.4;id"]).0 == 2 && ksPrint(["allow:10.0.0.0/99x"]).0 == 2, "resolvers and exceptions validated")
@@ -486,12 +497,14 @@ do {
     """.write(toFile: fake, atomically: true, encoding: .utf8)
     chmod(fake, 0o755)
     let (oldDir, oldTool) = (GlobalDNS.dir, GlobalDNS.networksetup)
+    let oldList = GlobalDNS.listServices
     GlobalDNS.dir = base + "/db"; GlobalDNS.networksetup = fake
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi")] }
     try! "9.9.9.9\n".write(toFile: base + "/svc/dns", atomically: true, encoding: .utf8)
     try! "home.test\n".write(toFile: base + "/svc/search", atomically: true, encoding: .utf8)
     check(GlobalDNS.set("Wi-Fi", .init(servers: ["10.0.0.53"], search: ["corp"])) && GlobalDNS.current("Wi-Fi") == .init(servers: ["10.0.0.53"], search: ["corp"]),
           "set is verified by reading back")
-    var st = GlobalDNS.Store(original: ["Wi-Fi": .init(servers: ["9.9.9.9"], search: ["home.test"])], owners: [])
+    var st = GlobalDNS.Store(original: ["SVC-1": .init(servers: ["9.9.9.9"], search: ["home.test"])], owners: [])
     FileManager.default.createFile(atPath: base + "/FAIL", contents: nil)
     check((try? GlobalDNS.settle(&st)) == nil && FileManager.default.fileExists(atPath: GlobalDNS.path), "a failed restore keeps the backup")
     try? FileManager.default.removeItem(atPath: base + "/FAIL")
@@ -504,9 +517,42 @@ do {
     check(!taken && GlobalDNS.current("Wi-Fi")?.servers == ["9.9.9.9"], "a damaged backup blocks DNS changes")
     check(GlobalDNS.repair().contains("damaged") && FileManager.default.fileExists(atPath: GlobalDNS.path)
           && GlobalDNS.repair(reset: true).contains("removed") && !FileManager.default.fileExists(atPath: GlobalDNS.path), "only --reset drops a damaged backup")
+    // renamed service: still restored (by its ID); a 1.19 store keyed by name works too
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi Renamed")] }
+    try? FileManager.default.removeItem(atPath: GlobalDNS.path)
+    _ = GlobalDNS.set("Wi-Fi", .init(servers: ["10.1.1.1"], search: ["x"]))
+    var st2 = GlobalDNS.Store(original: ["SVC-1": .init(servers: ["9.9.9.9"], search: ["home.test"])], owners: [])
+    check((try? GlobalDNS.settle(&st2)) != nil && GlobalDNS.current("Wi-Fi")?.servers == ["9.9.9.9"], "restore follows the service ID after a rename")
+    check(GlobalDNS.name(for: "Wi-Fi", in: [("SVC-1", "Wi-Fi")]) == "Wi-Fi", "stores keyed by name (1.19) still map")
+    try! FileManager.default.createDirectory(atPath: GlobalDNS.dir, withIntermediateDirectories: true)
+    FileManager.default.createFile(atPath: GlobalDNS.path, contents: Data("{}".utf8), attributes: [.posixPermissions: 0])
+    if geteuid() != 0, case .damaged = GlobalDNS.load() { check(true, "an unreadable backup counts as damaged, not missing") }
+    else if geteuid() != 0 { check(false, "an unreadable backup counts as damaged, not missing") }
+    chmod(GlobalDNS.path, 0o600)
+    // a tunnel's DNS that can't be applied fails the connect
+    FileManager.default.createFile(atPath: base + "/FAIL", contents: nil)
+    var st3 = GlobalDNS.Store(original: ["SVC-1": .init(servers: ["9.9.9.9"], search: ["home.test"])],
+                              owners: [.init(name: "x", iface: "utun99", servers: ["1.1.1.1"], search: [])])
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi")] }
+    let oldLive = GlobalDNS.isLive
+    GlobalDNS.isLive = { _ in true }
+    check((try? GlobalDNS.settle(&st3)) == nil, "a tunnel's DNS that can't be applied fails (so the connect is undone)")
+    GlobalDNS.isLive = oldLive
+    try? FileManager.default.removeItem(atPath: base + "/FAIL")
+    GlobalDNS.listServices = oldList
     GlobalDNS.dir = oldDir; GlobalDNS.networksetup = oldTool
     try? FileManager.default.removeItem(atPath: base)
 }
+
+print("verified tool copies (Homebrew bottles)")
+check(Bottles.osTags(major: 26, arm: true) == ["arm64_tahoe", "arm64_sequoia", "arm64_sonoma", "arm64_ventura", "all"]
+      && Bottles.osTags(major: 15, arm: false) == ["sequoia", "sonoma", "ventura", "all"], "bottle tags for this Mac, newest first")
+check(Bottles.homebrewDependency("@@HOMEBREW_PREFIX@@/opt/openssl@4/lib/libssl.4.dylib")! == ("openssl@4", "libssl.4.dylib")
+      && Bottles.homebrewDependency("@@HOMEBREW_CELLAR@@/lzo/2.10/lib/liblzo2.2.dylib")! == ("lzo", "liblzo2.2.dylib")
+      && Bottles.homebrewDependency("/usr/lib/libSystem.B.dylib") == nil, "Homebrew library references in bottles")
+check(Helper.installer(user: "t", moveFrom: []).contains("bottles \"$NEW\"") && Helper.installer(user: "t", moveFrom: []).contains("NOT verified"),
+      "installer uses verified bottles, falls back visibly")
+check(Helper.script.contains("killswitch-boot)") && KillSwitch.bootPlistText.contains("<string>--boot</string>"), "boot-time kill switch wiring")
 
 print("traffic history")
 do {

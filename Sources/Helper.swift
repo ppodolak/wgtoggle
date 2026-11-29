@@ -55,7 +55,7 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 15 ;;
+      version) echo 16 ;;
       dns-reset)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/wgtoggle-root" wgcore dns-repair --reset ;;
       dns-repair)
@@ -72,7 +72,7 @@ enum Helper {
           grep -iE '^[[:space:]]*(--)?(client|dev|remote|port|proto|verify-x509-name|route|route-ipv6|dhcp-option|static-challenge|auth-user-pass|up|down|route-up|route-pre-down|ipchange|tls-verify|auth-user-pass-verify|plugin|script-security|setenv|setenv-safe|iproute|dns-updown|tls-crypt-v2-verify|engine|providers|pkcs11-providers)([[:space:]]|$)' "$conf" || true
         else
           check_conf
-          grep -iE '^[[:space:]]*(\[Interface\]|\[Peer\]|Address|AllowedIPs|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*(=|$)' "$conf" || true
+          grep -iE '^[[:space:]]*(\[Interface\]|\[Peer\]|Address|AllowedIPs|Endpoint|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*(=|$)' "$conf" || true
         fi ;;
       ovpn-identity)
         # Keychain account for a root-owned config: hashes of public material only (servers, CA, client cert)
@@ -98,6 +98,19 @@ enum Helper {
         fam=""; [[ "$ip" == *:* ]] && fam="-inet6"
         /sbin/route -n delete $fam -host "$ip" > /dev/null 2>&1 || true
         if [[ -n "$ifc" ]]; then /sbin/route -n add $fam -host "$ip" -interface "$ifc"; fi ;;
+      killswitch-boot)
+        # boot-time enforcement on|off: a root LaunchDaemon that loads the saved policy at startup
+        case "$name" in
+          on)
+            printf '%s\n' \#(shellQuote(KillSwitch.bootPlistText)) > \#(KillSwitch.bootPlist).tmp
+            chown root:wheel \#(KillSwitch.bootPlist).tmp && chmod 644 \#(KillSwitch.bootPlist).tmp && mv \#(KillSwitch.bootPlist).tmp \#(KillSwitch.bootPlist)
+            if [ -s \#(KillSwitch.stateFile) ]; then sed 's/@utun[0-9]*$//' \#(KillSwitch.stateFile) | sort -u > \#(KillSwitch.bootFile); else : > \#(KillSwitch.bootFile); fi
+            chmod 600 \#(KillSwitch.bootFile); echo "kill switch enforced from startup" ;;
+          off)
+            /bin/launchctl bootout system/com.wgtoggle.killswitch 2>/dev/null || true
+            rm -f \#(KillSwitch.bootPlist) \#(KillSwitch.bootFile); echo "kill switch no longer enforced from startup" ;;
+          *) echo "usage: killswitch-boot on|off" >&2; exit 2 ;;
+        esac ;;
       killswitch-status)
         exec /bin/bash "$H/killswitch.sh" --status ;;
       killswitch)
@@ -201,32 +214,42 @@ enum Helper {
         rm -rf "$NEW"; mkdir -p "$NEW/lib"
         # WGToggle's own core (this app's binary) and wireguard-go; nothing else is needed for WireGuard.
         cp \#(shellQuote(Bundle.main.executablePath ?? CommandLine.arguments[0])) "$NEW/wgtoggle-root"
-        for b in wireguard-go; do
-          src=$(/usr/bin/readlink -f "$BREW/bin/$b") || { echo "missing $b" >&2; exit 1; }
-          cp "$src" "$NEW/$b"
-        done
-        # OpenVPN is optional: copied when it's installed.
-        for p in "$BREW/sbin/openvpn" "$BREW/bin/openvpn"; do
-          if [[ -x "$p" ]]; then cp "$(/usr/bin/readlink -f "$p")" "$NEW/openvpn"; break; fi
-        done
-        # Bundle Homebrew dylibs (bash needs readline/ncurses/gettext) and point binaries at the copies.
-        changed=1
-        while [[ $changed == 1 ]]; do
-          changed=0
-          for f in "$NEW"/wireguard-go "$NEW"/openvpn "$NEW"/lib/*.dylib; do
-            [[ -f "$f" ]] || continue
-            for dep in $(otool -L "$f" | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local/(opt|Cellar|lib))' || true); do
-              base=$(basename "$dep")
-              if [[ ! -f "$NEW/lib/$base" ]]; then cp "$(/usr/bin/readlink -f "$dep")" "$NEW/lib/$base"; chmod u+w "$NEW/lib/$base"; changed=1; fi
-              if [[ "$f" == "$NEW/lib/"* ]]; then
-                install_name_tool -change "$dep" "@loader_path/$base" "$f" 2>/dev/null
-              else
-                install_name_tool -change "$dep" "@loader_path/lib/$base" "$f" 2>/dev/null
-              fi
+        # wireguard-go (and openvpn with its libraries) from Homebrew's official bottles, SHA-256 checked against
+        # Homebrew's API, not from the local Homebrew folder. Offline: local copies, recorded as unverified.
+        OVPN=""; for p in "$BREW/sbin/openvpn" "$BREW/bin/openvpn"; do [[ -x "$p" ]] && OVPN=--openvpn; done
+        if "$NEW/wgtoggle-root" bottles "$NEW" $OVPN > /dev/null; then
+          echo "tools: verified Homebrew bottles"
+        else
+          echo "WARNING: couldn't fetch verified Homebrew bottles (offline?); copying from the local Homebrew install" >&2
+          rm -rf "$NEW/lib"; mkdir -p "$NEW/lib"
+          for b in wireguard-go; do
+            src=$(/usr/bin/readlink -f "$BREW/bin/$b") || { echo "missing $b" >&2; exit 1; }
+            cp "$src" "$NEW/$b"
+          done
+          # OpenVPN is optional: copied when it's installed.
+          for p in "$BREW/sbin/openvpn" "$BREW/bin/openvpn"; do
+            if [[ -x "$p" ]]; then cp "$(/usr/bin/readlink -f "$p")" "$NEW/openvpn"; break; fi
+          done
+          # Bundle Homebrew dylibs (bash needs readline/ncurses/gettext) and point binaries at the copies.
+          changed=1
+          while [[ $changed == 1 ]]; do
+            changed=0
+            for f in "$NEW"/wireguard-go "$NEW"/openvpn "$NEW"/lib/*.dylib; do
+              [[ -f "$f" ]] || continue
+              for dep in $(otool -L "$f" | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local/(opt|Cellar|lib))' || true); do
+                base=$(basename "$dep")
+                if [[ ! -f "$NEW/lib/$base" ]]; then cp "$(/usr/bin/readlink -f "$dep")" "$NEW/lib/$base"; chmod u+w "$NEW/lib/$base"; changed=1; fi
+                if [[ "$f" == "$NEW/lib/"* ]]; then
+                  install_name_tool -change "$dep" "@loader_path/$base" "$f" 2>/dev/null
+                else
+                  install_name_tool -change "$dep" "@loader_path/lib/$base" "$f" 2>/dev/null
+                fi
+              done
             done
           done
-        done
-        for l in "$NEW"/lib/*.dylib; do [[ -f "$l" ]] && install_name_tool -id "@loader_path/$(basename "$l")" "$l" 2>/dev/null; done
+          for l in "$NEW"/lib/*.dylib; do [[ -f "$l" ]] && install_name_tool -id "@loader_path/$(basename "$l")" "$l" 2>/dev/null; done
+          echo "source: local Homebrew install, NOT verified ($(date -u +%FT%TZ))" > "$NEW/PROVENANCE"
+        fi
         for f in "$NEW"/wireguard-go "$NEW"/openvpn "$NEW"/lib/*.dylib; do [[ -f "$f" ]] && codesign -f -s - "$f" 2>/dev/null; done
         if [[ -f "$NEW/openvpn" ]]; then "$NEW/openvpn" --version > /dev/null || { echo "bundled openvpn does not run" >&2; exit 1; }; fi
         "$NEW/wireguard-go" --version > /dev/null || { echo "copied wireguard-go does not run" >&2; exit 1; }
@@ -245,7 +268,7 @@ enum Helper {
         cat > "$NEW/killswitch.sh" <<'KILLSWITCH'
         \#(KillSwitch.script)
         KILLSWITCH
-        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wgtoggle-root "$NEW"/wireguard-go "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-stop "$NEW"/ovpn-dns.sh "$NEW"/killswitch.sh
+        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 644 "$NEW/PROVENANCE"; chmod 755 "$NEW" "$NEW"/wgtoggle-root "$NEW"/wireguard-go "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-stop "$NEW"/ovpn-dns.sh "$NEW"/killswitch.sh
         if [[ -f "$NEW/openvpn" ]]; then chmod 755 "$NEW/openvpn"; fi
         mkdir -p /Library/PrivilegedHelperTools
         touchpath "$H"; rm -rf "$H"; mv "$NEW" "$H"
@@ -315,7 +338,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 15
+    static let currentVersion = 16
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false
@@ -388,7 +411,7 @@ enum Helper {
 
 
     static func uninstall() throws {
-        try runAsAdmin("rm -f \(sudoers) && rm -rf \(shellQuote(dir))")
+        try runAsAdmin("rm -f \(sudoers) \(KillSwitch.bootPlist) \(KillSwitch.bootFile) && rm -rf \(shellQuote(dir))")
     }
 
     /// Runs the helper via `sudo -n` (never prompts). Returns combined output; throws on failure.

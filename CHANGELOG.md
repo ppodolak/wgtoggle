@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Security
+- **Verified tool copies**: the passwordless helper's `wireguard-go`, `openvpn` and openvpn's libraries come from Homebrew's official bottles, checked against the SHA-256 Homebrew's API publishes, instead of the user-writable local Homebrew folder. The source is recorded in `PROVENANCE` and shown by `wgtoggle version`; offline installs fall back visibly.
+- Kill switch: VPN servers are only allowed on their protocol and port; outside a full tunnel, ICMPv6 is limited to neighbour discovery and router solicitation.
+- Kill switch: explicit enforcement states (`enforced`, `pf-disabled`, `anchor-not-evaluated`, `rules-missing`, `rules-modified`) in `wgtoggle killswitch verify` and the menu; a protected tunnel whose config isn't found keeps its rules (removing a tunnel unprotects it on purpose).
+- Kill switch: optional enforcement from startup (`wgtoggle killswitch boot on`, menu → Enforce from Startup), via a root LaunchDaemon that loads the policy before anyone logs in.
+
+### Fixed
+- A connect fails (and is undone) when its global DNS can't be applied.
+- Global DNS follows network services by their system ID, so renaming a service doesn't break restoring it; an unreadable backup counts as damaged, not missing.
+- Multi-hop and the kill switch now see the servers of root-owned WireGuard configs (passwordless mode).
+
+### Changed
+- Passwordless helper v16.
+
+### Tests
+- A pf state created by another anchor's `keep state` rule is removed when the kill switch loads; IPv6 packets to a protected network are counted as blocked by pf; boot-time enforcement; a weekly soak test (WireGuard rounds with handshake, DNS and kill switch checks against a clean baseline, then the OpenVPN suite).
+
 ## 1.19.0 - 2026-11-29
 
 ### Security

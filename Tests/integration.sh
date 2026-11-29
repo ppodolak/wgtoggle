@@ -176,7 +176,10 @@ AllowedIPs = 1.1.1.1/32
 CONF
 chmod 600 "$CONF_DIR/ks.conf"
 curl -sm8 -o /dev/null https://1.1.1.1 || fail "1.1.1.1 not reachable before the test"
-# a connection opened BEFORE the kill switch must not keep sending afterwards
+# a connection opened BEFORE the kill switch must not keep sending afterwards, even when another anchor gave it
+# a pf state (states are checked before rules, so the kill switch has to remove them)
+TOKEN_TEST=$(sudo pfctl -E 2>&1 | sed -n 's/.*Token : //p')
+echo "pass out quick proto tcp from any to 1.1.1.1 port 80 keep state" | sudo pfctl -q -a com.apple/zz-wgtoggle-test -f -
 rm -f /tmp/ks-ready /tmp/ks-go /tmp/ks-result
 python3 - <<'PY' &
 import os, socket, time
@@ -192,12 +195,15 @@ open("/tmp/ks-result", "w").write(r)
 PY
 for i in $(seq 1 40); do [ -e /tmp/ks-ready ] && break; sleep 0.25; done
 [ -e /tmp/ks-ready ] || fail "couldn't open the test connection"
+sudo pfctl -s states 2>/dev/null | grep -q "1.1.1.1:80" || fail "test setup: no pf state for the test connection"
 "$W" killswitch on ks
+! sudo pfctl -s states 2>/dev/null | grep -q "1.1.1.1:80" || fail "pf state to the protected host survived the kill switch"
 grep -q "1.1.1.1/32" <<< "$("$W" killswitch status)" || fail "kill switch not active"
 if curl -sm5 -o /dev/null https://1.1.1.1; then fail "kill switch didn't block the protected network"; fi
 touch /tmp/ks-go; wait
 [[ "$(cat /tmp/ks-result)" != got ]] || fail "a connection opened before the kill switch still got through"
 echo "existing connection: $(cat /tmp/ks-result)"
+sudo pfctl -q -a com.apple/zz-wgtoggle-test -F all; sudo pfctl -q -X "$TOKEN_TEST" 2>/dev/null || true
 rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
 grep -q "no state" <<< "$rules" || fail "pass rules keep state"
 "$W" killswitch verify > /dev/null || fail "freshly loaded rules don't verify"
@@ -221,6 +227,36 @@ grep -q "pass out quick on $KS_IF inet from any to 1.1.1.1" <<< "$rules" || fail
 grep -q "pass out quick on utun" <<< "$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)" && fail "rules still allow the old interface after down"
 # pf flushed behind our back: the status check notices
 sudo pfctl -a com.apple/wgtoggle -F rules 2>/dev/null
+echo "== kill switch, IPv6: packets to a protected IPv6 network can't leave through another interface"
+cat >> "$CONF_DIR/ks.conf" <<CONF
+
+[Peer]
+PublicKey = $("$W" genkey | "$W" pubkey)
+AllowedIPs = fd99:77::/64
+CONF
+"$W" killswitch apply > /dev/null
+cat > "$CONF_DIR/v6t.conf" <<CONF
+[Interface]
+PrivateKey = $("$W" genkey)
+Address = fd98::2/128
+
+[Peer]
+PublicKey = $("$W" genkey | "$W" pubkey)
+Endpoint = 127.0.0.1:51830
+AllowedIPs = fd98:1::/64
+CONF
+chmod 600 "$CONF_DIR/v6t.conf"
+"$W" up v6t
+V6IF=$(route -n get -inet6 fd98:1::1 | awk '/interface:/ {print $2}')
+[[ "$V6IF" == utun* ]] || fail "v6t's interface not found ($V6IF)"
+sudo route -q -n add -inet6 fd99:77::/64 -interface "$V6IF"
+before=$(sudo pfctl -a com.apple/wgtoggle -vs rules | grep -A1 "to fd99:77::/64" | grep -A1 block | sed -n 's/.*Packets: \([0-9]*\).*/\1/p' | head -1)
+ping6 -c 3 -i 0.2 fd99:77::5 > /dev/null 2>&1 || true
+after=$(sudo pfctl -a com.apple/wgtoggle -vs rules | grep -A1 "to fd99:77::/64" | grep -A1 block | sed -n 's/.*Packets: \([0-9]*\).*/\1/p' | head -1)
+echo "IPv6 block rule packets: ${before:-0} -> ${after:-0}"
+[ "${after:-0}" -gt "${before:-0}" ] || fail "IPv6 packets to the protected network weren't blocked by pf"
+sudo route -q -n delete -inet6 fd99:77::/64 > /dev/null 2>&1 || true
+"$W" down v6t; rm -f "$CONF_DIR/v6t.conf"
 "$W" killswitch disable
 curl -sm8 -o /dev/null https://1.1.1.1 || fail "still blocked after turning the kill switch off"
 grep -q "not active" <<< "$("$W" killswitch status)" || fail "kill switch still reported active"
@@ -244,6 +280,22 @@ grep -qE '^ci utun[0-9]+ ' <<< "$(sudo -n $H status)" || fail "helper status mis
 grep -q '"interface"' <<< "$("$W" status --json)" || fail "no interface in status"
 "$W" down ci
 [[ "$(state ci)" == down ]] || fail "expected down via helper"
+
+echo "== kill switch enforced from startup (simulated: the LaunchDaemon's command)"
+"$W" killswitch on ci > /dev/null
+"$W" killswitch boot on
+[ -f /Library/LaunchDaemons/com.wgtoggle.killswitch.plist ] || fail "boot LaunchDaemon not installed"
+plutil -lint /Library/LaunchDaemons/com.wgtoggle.killswitch.plist > /dev/null || fail "boot plist invalid"
+sudo grep -qx "net:10.99.1.0/24" /var/db/wgtoggle-killswitch.boot || fail "boot policy missing ci's network: $(sudo cat /var/db/wgtoggle-killswitch.boot)"
+! sudo grep -q "@utun" /var/db/wgtoggle-killswitch.boot || fail "boot policy names interfaces (at startup every tunnel is down)"
+sudo pfctl -q -a com.apple/wgtoggle -F all
+sudo /bin/bash /Library/PrivilegedHelperTools/wgtoggle/killswitch.sh --boot > /dev/null
+grep -q "block return out quick inet from any to 10.99.1.0/24" <<< "$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)" || fail "boot run didn't load the rules"
+"$W" killswitch boot off
+[ ! -f /Library/LaunchDaemons/com.wgtoggle.killswitch.plist ] || fail "boot LaunchDaemon left behind"
+"$W" killswitch disable > /dev/null
+grep -q "bottles\|local Homebrew" /Library/PrivilegedHelperTools/wgtoggle/PROVENANCE || fail "no provenance record"
+cat /Library/PrivilegedHelperTools/wgtoggle/PROVENANCE
 
 echo "== reinstall over an existing install (the app's update path), then uninstall"
 "$APP/Contents/MacOS/WGToggle" --diagnose --print-installer > /tmp/wgt-install.sh

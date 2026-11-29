@@ -8,6 +8,9 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "wgcore" {
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "ovpncheck" {
     exit(OpenVPN.checkMain(Array(CommandLine.arguments.dropFirst(2))))
 }
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "bottles" {
+    exit(Bottles.main(Array(CommandLine.arguments.dropFirst(2))))
+}
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "ovpnidentity" {
     exit(Credentials.identityMain(Array(CommandLine.arguments.dropFirst(2))))
 }

@@ -218,7 +218,7 @@ WGToggle checks rules 1–3 when you add a tunnel.
 | Tunnel routes | Protection |
 |---|---|
 | Private networks (e.g. `10.20.0.0/16`) | those networks only through the tunnel; the rest of your traffic is untouched |
-| Everything (`0.0.0.0/0`, `::/0`) | all traffic, IPv4 and IPv6, only through the tunnel, except loopback, DHCP, IPv6 neighbour discovery, the VPN servers, your exceptions and, in standard mode, the local network. DNS outside the tunnel only to resolvers you allow. One full tunnel can be protected at a time |
+| Everything (`0.0.0.0/0`, `::/0`) | all traffic, IPv4 and IPv6, only through the tunnel, except loopback, DHCP, IPv6 neighbour discovery (no other ICMPv6), the VPN servers on their protocol and port only, your exceptions and, in standard mode, the local network. DNS outside the tunnel only to resolvers you allow. One full tunnel can be protected at a time |
 
 Modes and exceptions (`wgtoggle killswitch …`):
 
@@ -227,7 +227,8 @@ Modes and exceptions (`wgtoggle killswitch …`):
 | `mode strict` | full tunnels don't allow the local network either (menu: Kill Switch → Strict) |
 | `allow 192.168.50.0/24` / `disallow …` | a network that's always reachable outside the tunnel |
 | `resolver add 9.9.9.9` | a DNS server a full tunnel that's down may use to find its server again (with none, only LAN resolvers in standard mode) |
-| `verify` | checks that pf is on and enforces exactly the rules WGToggle loaded |
+| `verify` | what pf really enforces: `enforced`, `off`, `pf-disabled`, `anchor-not-evaluated`, `rules-missing` or `rules-modified` (the menu shows a warning for anything but enforced) |
+| `boot on` / `boot off` | enforce from startup, before anyone logs in (passwordless mode): until a protected tunnel connects, its networks (or, for a full tunnel, the internet) stay blocked |
 
 The rules keep no connection state, and loading them cuts existing connections to protected networks, so nothing opened earlier keeps flowing. The rules follow each tunnel's interface as it connects and disconnects, and in passwordless mode they're checked every minute, after wake and after network changes, and reloaded if pf was disabled or flushed. pf rules don't survive a restart: with the passwordless helper they're re-armed at launch.
 
@@ -309,7 +310,7 @@ The log file is `0600` (readable only by you) and rotates at 1 MB, keeping one b
 
 Homebrew's `wireguard-go` (and `openvpn`) are writable by your user, and so is the app, so letting sudo run them without a password would give root to anything running as you. Passwordless mode avoids that:
 
-- Root-owned copies of WGToggle's WireGuard core, `wireguard-go` and `openvpn` (with its libraries) go into `/Library/PrivilegedHelperTools/wgtoggle/`.
+- Root-owned copies of WGToggle's WireGuard core, `wireguard-go` and `openvpn` (with its libraries) go into `/Library/PrivilegedHelperTools/wgtoggle/`. `wireguard-go`, `openvpn` and the libraries come from Homebrew's official bottles, checked against the SHA-256 that Homebrew's API publishes, not from your local Homebrew folder (offline, the local copies are used and recorded as unverified). `wgtoggle version` shows where they came from.
 - `/etc/sudoers.d/wgtoggle` allows exactly one command without a password: the helper script in that folder.
 - The helper only accepts `up NAME`, `down NAME` and `status`, checks the name, and only runs configs in `/etc/wireguard/` that are owned by root and not writable by anyone else.
 - Your configs are moved into `/etc/wireguard/`. Adding, editing or removing a tunnel still asks for your password.

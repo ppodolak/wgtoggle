@@ -216,6 +216,13 @@ enum CLI {
             // killswitch [status] | on NAME… | off NAME… | apply | disable | mode standard|strict
             //            | allow NET… | disallow NET… | resolver add|remove IP…
             let sub = rest.first ?? "status"
+            if sub == "boot" {
+                // boot on|off: enforce the kill switch from startup (passwordless mode)
+                guard let v = rest.dropFirst().first, ["on", "off", "status"].contains(v) else { fputs("usage: wgtoggle killswitch boot on|off|status\n", stderr); return 2 }
+                if v == "status" { print("enforced from startup: \(KillSwitch.bootEnabled ? "yes" : "no")"); return 0 }
+                guard Helper.isInstalled && Helper.installedVersion >= 16 else { fputs("wgtoggle killswitch boot: needs passwordless mode (helper v16)\n", stderr); return 1 }
+                do { print(try Helper.run(["killswitch-boot", v]), terminator: ""); return 0 } catch { fputs("\(error.localizedDescription)\n", stderr); return 1 }
+            }
             if ["mode", "allow", "disallow", "resolver"].contains(sub) {
                 let args = Array(rest.dropFirst())
                 switch sub {
@@ -258,12 +265,14 @@ enum CLI {
                 }
             case "off": KillSwitch.tunnels.subtract(names)
             case "verify":
-                // pf enabled, com.apple anchors evaluated, and our anchor exactly as loaded
+                // what pf really enforces: enforced | off | pf-disabled | anchor-not-evaluated | rules-missing | rules-modified
                 do {
-                    let out = Helper.isInstalled && Helper.installedVersion >= 15
+                    let out = Helper.isInstalled && Helper.installedVersion >= 16
                         ? try Helper.run(["killswitch-status"]) : try sudoRoot(KillSwitch.command(["--status"]))
-                    print(out, terminator: ""); return 0
-                } catch { fputs("kill switch not intact: \(error.localizedDescription)\n", stderr); return 1 }
+                    let st = KillSwitch.parseEnforcement(out)
+                    print("kill switch: \(st.summary)")
+                    return st == .enforced || (st == .off && KillSwitch.tunnels.isEmpty) ? 0 : 1
+                } catch { fputs("kill switch: can't check: \(error.localizedDescription)\n", stderr); return 1 }
             case "disable": KillSwitch.tunnels = []
             case "apply": break
             default: fputs("usage: wgtoggle killswitch [status | on NAME… | off NAME… | apply | disable | mode standard|strict | allow NET… | disallow NET… | resolver add|remove IP…]\n", stderr); return 2
@@ -303,6 +312,9 @@ enum CLI {
                 try? p.run(); p.waitUntilExit()
                 print(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
             } else { print("wireguard-go not installed (brew install wireguard-go)") }
+            if Helper.toolsInstalled, let p = try? String(contentsOfFile: "\(Helper.dir)/PROVENANCE", encoding: .utf8) {
+                print("root tool copies (\(Helper.dir)):"); p.split(separator: "\n").forEach { print("  \($0)") }
+            }
             print("passwordless helper: \(Helper.isInstalled ? "v\(Helper.installedVersion)\(Helper.needsUpdate ? " (update available in the app)" : "")" : "not installed")")
             return 0
         case "diagnose":
