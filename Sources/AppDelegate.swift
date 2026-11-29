@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var busy: String?            // e.g. "Connecting wg-dev…" while a command runs
     var blinkTimer: Timer?
     var blinkPhase = 0
+    var sampling = false   // one stats sample at a time; ticks during a slow one are dropped
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
@@ -57,7 +58,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { Notify.helperUpdateNeeded(installed: v) }
                 }
                 // After a crash or reboot, resolvers of tunnels that aren't running anymore can be left behind.
-                if v >= 4, let out = try? Helper.run(["dns-repair"]), !out.contains("nothing to repair"), !out.isEmpty {
+                // v7+ takes the system-wide root lock, so this can't overlap a connect or an install.
+                if v >= 7, let out = try? Helper.run(["dns-repair"]), !out.contains("nothing to repair"), !out.isEmpty {
                     Log.info("dns repair at launch", detail: out.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
             }

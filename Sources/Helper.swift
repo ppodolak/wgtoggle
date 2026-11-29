@@ -219,6 +219,9 @@ enum Helper {
             throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unsupported user name"])
         }
         let text = installer(user: user, moveFrom: withRule ? movingConfigs.map(\.path) : [], sudoers: withRule)
+        // Fingerprint the sources now: a source changed while the install ran must not be deleted afterwards.
+        let before = Dictionary(movingConfigs.compactMap { t in FileManager.default.contents(atPath: t.path).map { (t.path, sha256($0)) } },
+                                uniquingKeysWith: { a, _ in a })
         let hash = sha256(Data(text.utf8))
         let tmp = NSTemporaryDirectory() + "wgtoggle-install-\(UUID().uuidString).sh"
         try text.write(toFile: tmp, atomically: true, encoding: .utf8)
@@ -230,8 +233,21 @@ enum Helper {
             echo "\(hash)  $S" | shasum -a 256 -c - >/dev/null && \
             /bin/bash "$S"; rc=$?; rm -f "$S"; exit $rc
             """)
-        // Configs now live in /etc/wireguard; remove the user-writable copies so they can't shadow them.
-        for t in movingConfigs { try? FileManager.default.removeItem(atPath: t.path) }
+        // Configs now live in /etc/wireguard; remove the user-writable copies so they can't shadow them,
+        // but only if they're still exactly what was migrated.
+        var problems: [String] = []
+        for t in withRule ? movingConfigs : [] {
+            guard let data = FileManager.default.contents(atPath: t.path), sha256(data) == before[t.path] else {
+                problems.append("\(t.path) changed during the install and was kept; the root-owned copy has the earlier version")
+                continue
+            }
+            do { try FileManager.default.removeItem(atPath: t.path) }
+            catch { problems.append("couldn't remove \(t.path): \(error.localizedDescription)") }
+        }
+        if !problems.isEmpty {
+            Log.warn("helper install: " + problems.joined(separator: "; "))
+            Notify.error("Check your configs after the install", problems.joined(separator: "\n"))
+        }
         return out
     }
 

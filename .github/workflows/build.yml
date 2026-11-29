@@ -65,15 +65,22 @@ jobs:
           path: build/WGToggle-*.dmg*
 
   integration:
-    # Real system: a real wg-quick tunnel, the CLI, the real helper install and helper-driven up/down.
-    runs-on: macos-15
+    # Real system: a real wg-quick tunnel, the CLI, the real helper install and helper-driven up/down,
+    # plus the self-tests, on each macOS runner generation GitHub offers.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Integration test
         run: |
+          sw_vers -productVersion
           brew install wireguard-tools
+          Tests/run.sh
           ./build.sh
           Tests/integration.sh
 
@@ -110,9 +117,14 @@ jobs:
 
           Requires macOS 13+ and Homebrew (wireguard-tools is installed automatically). Changes: [CHANGELOG.md](https://github.com/$REPO/blob/main/CHANGELOG.md).
           NOTES
-          gh release create "$GITHUB_REF_NAME" --repo "$REPO" \
-            "WGToggle-$VERSION.dmg" "WGToggle-$VERSION.dmg.sha256" \
-            --title "WGToggle $VERSION" --notes-file notes.md --generate-notes
+          # Idempotent, so a failed run can simply be re-run.
+          if gh release view "$GITHUB_REF_NAME" --repo "$REPO" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$REPO" --clobber "WGToggle-$VERSION.dmg" "WGToggle-$VERSION.dmg.sha256"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$REPO" \
+              "WGToggle-$VERSION.dmg" "WGToggle-$VERSION.dmg.sha256" \
+              --title "WGToggle $VERSION" --notes-file notes.md --generate-notes
+          fi
 
       - name: Update Homebrew cask
         env:
@@ -124,5 +136,6 @@ jobs:
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/ppodolak/homebrew-tap.git" tap
           cd tap
           sed -i -E "s/^  version \".*\"/  version \"$VERSION\"/; s/^  sha256 \".*\"/  sha256 \"$SHA\"/" Casks/wgtoggle.rb
+          if git diff --quiet; then echo "cask already at $VERSION"; exit 0; fi
           git -c user.name="Paweł Podolak" -c user.email="ppodolak@users.noreply.github.com" commit -am "wgtoggle $VERSION"
           git push origin HEAD

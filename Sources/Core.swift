@@ -376,7 +376,7 @@ let rootLock = "/var/run/wgtoggle-root.lock"
 func detachedLauncher(_ full: String, user: String = NSUserName(), lock: String = rootLock) -> String {
     let job = "set -o pipefail; ( \(full) ) 2>&1 | /usr/bin/sed -E 's/((Private|Preshared|private|preshared)[Kk]ey[[:space:]]*=[[:space:]]*)[^[:space:]]+/\\1<redacted>/'"
     return """
-    find /tmp -maxdepth 1 -name 'wgtoggle.*' -user root -mmin +120 -exec rm -rf {} + 2>/dev/null
+    for old in /tmp/wgtoggle.*; do [ -e "$old/rc" ] && [ -n "$(find "$old" -maxdepth 0 -user root -mmin +120)" ] && rm -rf "$old"; done 2>/dev/null
     D=$(/usr/bin/mktemp -d /tmp/wgtoggle.XXXXXXXX) || exit 1
     /bin/chmod 711 "$D"
     O=$(/usr/bin/mktemp "$D/o.XXXXXXXXXXXX") && /bin/chmod 600 "$O"

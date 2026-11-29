@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 1.14.3 - 2026-11-29
+
+### Fixed
+- Turning on passwordless mode could delete a config that was edited while the install ran. Originals are only removed if they're unchanged; otherwise they're kept and you're told.
+- The cleanup of old privileged job results could remove the folder of a job that was still running; it now only removes finished ones.
+- DNS repair at launch only runs with helper v7+, which takes the system-wide lock.
+- A slow statistics sample can't pile up behind the 5-second timer anymore (one at a time).
+
+### Changed
+- CI runs the self-tests and the real integration test on macOS 14 and macOS 15.
+- Releases can be re-run safely: an existing release gets its files re-uploaded, and the cask is only committed when it actually changes.
+
 ## 1.14.2 - 2026-11-28
 
 ### Fixed

@@ -200,6 +200,18 @@ do {
     let o2 = (try? String(contentsOfFile: p2[1], encoding: .utf8)) ?? ""
     check(o2.contains("PrivateKey = <redacted>") && !o2.contains("yAnz5TF"), "keys redacted before output reaches disk")
     try? FileManager.default.removeItem(atPath: p2[0])
+    // stale-result sweep: an old dir of a job that finished goes, one still running (no rc) stays
+    let oldDone = "/tmp/wgtoggle.testdone\(UUID().uuidString.prefix(4))", oldRunning = "/tmp/wgtoggle.testrun\(UUID().uuidString.prefix(4))"
+    for d in [oldDone, oldRunning] { try! FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true) }
+    FileManager.default.createFile(atPath: oldDone + "/rc", contents: Data("0\n".utf8))
+    for d in [oldDone, oldRunning] {   // 3 hours old
+        let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/touch"); t.arguments = ["-t", "202001010000", d]; try! t.run(); t.waitUntilExit()
+    }
+    let sweep = detachedLauncher("true", lock: NSTemporaryDirectory() + "wgtest.lock").replacingOccurrences(of: "-user root", with: "-user \(NSUserName())")
+    let sp = Process(); sp.executableURL = URL(fileURLWithPath: "/bin/bash"); sp.arguments = ["-c", sweep]; sp.standardOutput = FileHandle.nullDevice
+    try! sp.run(); sp.waitUntilExit()
+    check(!FileManager.default.fileExists(atPath: oldDone) && FileManager.default.fileExists(atPath: oldRunning), "sweep removes finished old results, never a job still running")
+    try? FileManager.default.removeItem(atPath: oldRunning)
     // two jobs at once: the second waits for the lock, so it sees what the first wrote
     let marker = NSTemporaryDirectory() + "wgtest-order-\(UUID().uuidString.prefix(6))"
     let (a1, _) = launch("sleep 1.5; echo first > \(marker)")

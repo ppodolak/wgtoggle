@@ -158,6 +158,8 @@ extension AppDelegate {
 
     func sampleStats() {
         if demoMode { stats = Demo.stats.filter { Demo.up.contains($0.key) }; refreshIcon(); return }
+        guard !sampling else { return }
+        sampling = true
         let tunnels = listTunnels()
         let health = self.health   // only ever used on statsQueue
         // The app delegate lives as long as the app, so strong captures are fine (and Sendable: it's main-actor).
@@ -165,6 +167,7 @@ extension AppDelegate {
             let r = health.sample(tunnels: tunnels)
             let failedChecks = health.newlyFailedChecks
             DispatchQueue.main.async { MainActor.assumeIsolated {
+                self.sampling = false
                 self.stats = r.stats
                 for name in r.newlyStuck { self.handleStuck(name) }
                 for name in failedChecks {
