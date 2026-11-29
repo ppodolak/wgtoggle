@@ -13,3 +13,8 @@ cp Tests/OpenVPNTests.swift "$T/"
 # SANITIZE=thread Tests/run.sh: same tests under Thread Sanitizer
 swiftc ${SANITIZE:+-sanitize=$SANITIZE} -o "$T/selftest" "$T"/*.swift
 "$T/selftest"
+# shell completions must at least parse
+bash -n Resources/completions/wgtoggle.bash
+zsh -n Resources/completions/_wgtoggle
+if command -v fish > /dev/null; then fish -n Resources/completions/wgtoggle.fish; fi
+echo "completions parse"
