@@ -67,8 +67,50 @@ enum Bottles {
         return try r.get()
     }
 
-    /// The bottle for `formula`, verified against the SHA-256 Homebrew's API publishes, unpacked under `work`.
+    /// The bottle for `formula`: the current version's, verified against the SHA-256 Homebrew's API publishes. When
+    /// that version has no build for this Mac (Homebrew stops building some for Intel), the version installed here
+    /// is taken from Homebrew's registry instead, by the SHA-256 its index lists (only the version number comes
+    /// from this Mac). Unpacked under `work`.
     static func fetch(_ formula: String, into work: URL) throws -> Fetched {
+        do { return try fetchCurrent(formula, into: work) }
+        catch Failure.unsupported(let why) {
+            guard let v = installedVersion(formula) else { throw Failure.unsupported(why) }
+            return try fetchFromRegistry(formula, version: v, into: work, why: why)
+        }
+    }
+
+    /// Version folder of the formula in the local Homebrew Cellar (newest), as a plain version string.
+    static func installedVersion(_ formula: String) -> String? {
+        for prefix in ["/opt/homebrew", "/usr/local"] {
+            let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: "\(prefix)/Cellar/\(formula)")) ?? [])
+                .filter { $0.range(of: "^[0-9A-Za-z._+-]{1,40}$", options: .regularExpression) != nil }
+            if let v = dirs.sorted(by: { $0.compare($1, options: .numeric) == .orderedAscending }).last { return v }
+        }
+        return nil
+    }
+
+    /// A specific version from Homebrew's registry: its index lists each platform's bottle with the bottle's SHA-256.
+    static func fetchFromRegistry(_ formula: String, version: String, into work: URL, why: String) throws -> Fetched {
+        let repo = formula.replacingOccurrences(of: "@", with: "/")
+        guard let index = URL(string: "https://ghcr.io/v2/homebrew/core/\(repo)/manifests/\(version)") else { throw Failure.unsupported(why) }
+        let data = try get(index, headers: ["Authorization": "Bearer QQ==", "Accept": "application/vnd.oci.image.index.v1+json"])
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let list = json["manifests"] as? [[String: Any]]
+        else { throw Failure.badMetadata("\(formula) \(version): registry index unreadable") }
+        var byTag: [String: String] = [:]
+        for m in list {
+            guard let a = m["annotations"] as? [String: String], let ref = a["org.opencontainers.image.ref.name"],
+                  let digest = a["sh.brew.bottle.digest"], ref.hasPrefix(version + "."),
+                  digest.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { continue }
+            byTag[String(ref.dropFirst(version.count + 1))] = digest
+        }
+        guard let tag = osTags().first(where: { byTag[$0] != nil }), let sha = byTag[tag] else {
+            throw Failure.unsupported("\(why); \(formula) \(version) has no build for this Mac either")
+        }
+        guard let blob = URL(string: "https://ghcr.io/v2/homebrew/core/\(repo)/blobs/sha256:\(sha)") else { throw Failure.badMetadata(formula) }
+        return try download(formula, blob, sha: sha, tag: tag, into: work)
+    }
+
+    static func fetchCurrent(_ formula: String, into work: URL) throws -> Fetched {
         guard formula.range(of: "^[a-z0-9@._+-]+$", options: .regularExpression) != nil,
               let api = URL(string: "https://formulae.brew.sh/api/formula/\(formula).json") else { throw Failure.badMetadata("bad formula name \(formula)") }
         guard let info = try? JSONSerialization.jsonObject(with: try get(api)) as? [String: Any],
@@ -80,6 +122,10 @@ enum Bottles {
         guard let urlString = file["url"] as? String, let url = URL(string: urlString), url.scheme == "https", url.host == "ghcr.io",
               let sha = file["sha256"] as? String, sha.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
         else { throw Failure.badMetadata("\(formula) bottle entry is malformed") }
+        return try download(formula, url, sha: sha, tag: tag, into: work)
+    }
+
+    static func download(_ formula: String, _ url: URL, sha: String, tag: String, into work: URL) throws -> Fetched {
         let data = try get(url, headers: ["Authorization": "Bearer QQ=="])   // anonymous access to Homebrew's registry
         let got = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         guard got == sha else { throw Failure.mismatch("\(formula) bottle doesn't match its published SHA-256 (expected \(sha), got \(got))") }

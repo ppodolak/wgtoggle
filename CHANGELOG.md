@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Security
+- Tool verification on Macs Homebrew no longer builds the newest version for (some Intel Macs): the installed version's bottle is taken from Homebrew's registry by the SHA-256 its index lists.
 - Tool verification fails closed: a checksum mismatch, malformed package information or a Mac without a verified build aborts the helper install; only when Homebrew can't be reached does the app offer the local copies, and only after you approve them.
 - Full-tunnel kill switch: loading it also cuts existing connections outside the tunnel (pf states created by other rules); failing to cut them is reported as an error.
 - The kill switch check always refreshes what pf really enforces, even when the wanted policy can't be worked out; that error is shown on its own line in the menu.
