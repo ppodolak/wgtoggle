@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.21.0 - 2026-11-29
+
 ### Security
 - Tool verification on Macs Homebrew no longer builds the newest version for (some Intel Macs): the installed version's bottle is taken from Homebrew's registry by the SHA-256 its index lists.
 - Tool verification fails closed: a checksum mismatch, malformed package information or a Mac without a verified build aborts the helper install; only when Homebrew can't be reached does the app offer the local copies, and only after you approve them.
