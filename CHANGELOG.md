@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Security
+- **Kill switch** rules are bound to each protected tunnel's own interface: its traffic can't leave over Wi-Fi, Ethernet or another VPN, and a narrower protected network is blocked even inside a broader tunnel. Rules don't name physical interfaces, so adapters plugged in later are covered.
+- **Full-tunnel kill switch**: a protected tunnel that routes everything (`0.0.0.0/0`, `::/0`) now blocks all other traffic (IPv4 and IPv6) except LAN, loopback and the VPN servers; before, such routes were skipped. Private-network tunnels behave as before.
+- The kill switch is verified (pf enabled, rules loaded, matching the tunnels' interfaces) every minute, after wake and after network changes, and reloaded if needed (passwordless mode).
+- Multi-hop routes and the background route monitor take the system-wide root lock.
+
+### Fixed
+- WireGuard connects fail (and are undone) when a route can't be installed or isn't in the routing table afterwards, when a server would be routed into its own tunnel, when wireguard-go's reply is incomplete, or when a `PreUp`/`PostUp` hook fails (as with wg-quick; add `|| true` to a hook that may fail).
+- Disconnecting keeps the runtime state until the interface is really gone, stopping wireguard-go by verified PID if needed, so a failed teardown can be retried.
+- Global DNS (`DNS =`) restores search domains too, is shared correctly between tunnels (the last one out restores the original), and survives a crash or reboot: the originals are kept in `/var/db`, and `dns repair` and app launch put them back.
+- Configs are validated strictly: unknown keys or sections, out-of-range ports, MTU and keepalive, bad addresses and endpoints are errors with the line number.
+- Moving private keys to or from the Keychain is all or nothing; `wgtoggle keys` shows where each config's key lives, and passwordless mode says why it isn't used.
+- Tunnels started by wg-quick (older versions) are taken down by wg-quick when it's still installed, so its DNS changes are undone too.
+
+### Changed
+- Passwordless helper v13 (update it from Settings).
+
 ## 1.17.0 - 2026-11-29
 
 ### Security

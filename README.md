@@ -34,6 +34,7 @@ brew install --cask ppodolak/tap/wgtoggle
 - [Screenshots](#screenshots)
 - [OpenVPN](#openvpn)
 - [Running multiple tunnels](#running-multiple-tunnels)
+- [Kill switch, multi-hop, keys](#kill-switch-multi-hop-keys)
 - [Command line](#command-line)
 - [Logs](#logs)
 - [Passwordless mode](#passwordless-mode)
@@ -54,7 +55,8 @@ brew install --cask ppodolak/tap/wgtoggle
 - Toggle one or all: click a tunnel to turn it on or off, or use **Connect All** / **Disconnect All**.
 - Add tunnels: import several `.conf` files at once, paste a config from your VPN portal, or drag files onto the app icon.
 - Conflict checks: warns before saving a config whose `AllowedIPs` overlap another tunnel, that routes `0.0.0.0/0`, or that sets a global `DNS =`.
-- Hook approval: shows `PostUp`/`PreUp`/… commands and asks you before they run as root (see [Security](#security)).
+- Hook approval: shows `PostUp`/`PreUp`/… commands and asks you before they run as root (see [Security](#security)). A failing `PreUp`/`PostUp` hook cancels the connect and undoes it, as with wg-quick; end a hook with `|| true` if it may fail.
+- Kill switch, multi-hop and private keys in the Keychain (see [Kill switch, multi-hop, keys](#kill-switch-multi-hop-keys)).
 - No wg-quick: WGToggle brings tunnels up itself (addresses, MTU, routes, full tunnels, hooks, DNS) and only needs `wireguard-go`, which it installs with Homebrew in the background if it's missing.
 - Live progress: the menu bar icon pulses and steps through outline → half → filled while a tunnel connects or disconnects, and the menu shows *Connecting wg-dev…*.
 - Notifications: a banner on connect, on disconnect (including changes made in a terminal) and on errors. Click an error to open the Log Explorer. Can be turned off in the menu.
@@ -208,6 +210,21 @@ Several tunnels work side by side when they meet these conditions:
    > Use `ping`, `curl` or `dscacheutil -q host -a name host.corp` to test. `dig` and `nslookup` skip `/etc/resolver` and will wrongly say the name doesn't exist.
 
 WGToggle checks rules 1–3 when you add a tunnel.
+
+## Kill switch, multi-hop, keys
+
+**Kill switch** (menu → Kill Switch, or `wgtoggle killswitch on NAME`): traffic for a protected tunnel leaves only through that tunnel's own interface, never over Wi-Fi, Ethernet or another VPN. It uses macOS's own pf firewall and doesn't name your network adapters, so one plugged in later is covered too. What it protects depends on the tunnel:
+
+| Tunnel routes | Protection |
+|---|---|
+| Private networks (e.g. `10.20.0.0/16`) | those networks only through the tunnel; the rest of your traffic is untouched |
+| Everything (`0.0.0.0/0`, `::/0`) | all traffic, IPv4 and IPv6, only through the tunnel, except the local network (LAN, DHCP), loopback and the VPN servers; while the tunnel is down, DNS is allowed so it can reconnect |
+
+The rules follow each tunnel's interface as it connects and disconnects, and in passwordless mode they're checked every minute, after wake and after network changes, and reloaded if pf was disabled or flushed. pf rules don't survive a restart: with the passwordless helper they're re-armed at launch.
+
+**Multi-hop** (menu → Multi-Hop, or `wgtoggle hop NAME VIA`): a tunnel's server is reached through another tunnel, which is connected first.
+
+**Private keys in the Keychain** (Settings, or `wgtoggle keys on`): configs keep a marker instead of the key. Moving keys is all or nothing; `wgtoggle keys` shows where each config's key lives. Not used in passwordless mode: those configs are root-owned and only root can read them.
 
 ## Command line
 

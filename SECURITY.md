@@ -47,6 +47,11 @@ How the app protects against these, and what it can't protect against, is descri
 | Privileged job output | root-owned `0711` directory with an unguessable `0600` output file handed to you only when complete; removed a minute later |
 | Overlapping root changes | one system-wide lock (`/var/run/wgtoggle-root.lock`) for every privileged job, helper `up`/`down` and DNS repair; the app refuses new admin work while a timed-out job still runs |
 | Broken installs | root-owned journal, crash-safe backups (copied, verified, then published), rollback or completion on the next run |
+| Kill switch | pf rules bound to each protected tunnel's own interface, most specific network first, without naming physical interfaces; full tunnels block everything else (IPv4 and IPv6) except LAN, loopback and VPN servers; rules follow connects and disconnects and are verified (pf enabled, anchor loaded) every minute, after wake and network changes |
+| Connecting (WireGuard) | strict config parsing (unknown keys, bad numbers and addresses are errors); a connect only succeeds when the UAPI reply is complete, every route is in the routing table through the tunnel, and every PreUp/PostUp hook succeeded; otherwise it's undone |
+| Disconnecting (WireGuard) | runtime state is kept until the interface is really gone (wireguard-go is stopped by verified PID if needed), so a failed teardown can be retried |
+| Global DNS (`DNS =` in a config) | originals (servers and search domains, per network service) kept in root-owned `/var/db/wgtoggle-globaldns` before anything changes; tunnels share it as a stack, the last one out restores; `dns repair` and app launch restore it after a crash or reboot |
+| Route changes | the background route monitor and multi-hop routes take the same system-wide root lock as connects, DNS repair and the kill switch |
 
 **Known limits:**
 - **Dependency provenance.** The root-owned tool copies come from your Homebrew install at the time you install them. WGToggle can't independently verify those files, because anything running as you could also alter Homebrew or WGToggle. Install passwordless mode right after `brew install`/`brew upgrade wireguard-go` from a trusted network.
