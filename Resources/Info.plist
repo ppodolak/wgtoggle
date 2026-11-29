@@ -49,6 +49,10 @@
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>WGToggle needs Location access only to read the Wi-Fi network name, so it can switch to the profile you chose for that network. Your location is never used.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>WGToggle needs Location access only to read the Wi-Fi network name, so it can switch to the profile you chose for that network. Your location is never used.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Used to run wg-quick with administrator privileges.</string>
 	<key>NSHighResolutionCapable</key>

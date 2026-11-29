@@ -158,6 +158,8 @@ extension AppDelegate {
         statsQueue.async {
             let r = health.sample(tunnels: tunnels)
             let failedChecks = health.newlyFailedChecks
+            TrafficHistory.shared.record(up: r.stats.mapValues { (rx: $0.rx, tx: $0.tx) },
+                                         down: tunnels.filter { !$0.isUp }.map(\.name))
             DispatchQueue.main.async { MainActor.assumeIsolated {
                 self.sampling = false
                 self.stats = r.stats
@@ -241,6 +243,7 @@ extension AppDelegate {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { MainActor.assumeIsolated { self.autoConnect(reason: "network change") } }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) { MainActor.assumeIsolated { self.checkKillSwitch(reason: "network change") } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { MainActor.assumeIsolated { WiFiWatcher.shared.apply(reason: "network change") } }
             wasSatisfied.set(ok)
         }
         monitor.start(queue: DispatchQueue(label: "wgtoggle.path"))
@@ -256,6 +259,36 @@ extension AppDelegate {
             Log.warn("kill switch (\(reason)): \(fixed); rules reloaded")
             DispatchQueue.main.async { Notify.post(title: "Kill switch restored", body: fixed) }
         }
+    }
+
+    /// Profiles by Wi-Fi: switch on our own in passwordless mode, otherwise just say which profile fits.
+    func setupWiFiProfiles() {
+        WiFiWatcher.shared.onSwitch = { [weak self] profile, network in
+            guard let self else { return }
+            let tunnels = listTunnels(), members = Set(Profiles.all[profile] ?? [])
+            guard Set(tunnels.filter(\.isUp).map(\.name)) != members else { return }
+            if Helper.isInstalled && self.busy == nil {
+                Log.info("Wi-Fi \(network ?? "(none)"): switching to profile \(profile)")
+                self.switchToProfile(profile)
+                Notify.post(title: "Profile \(profile)", body: "Switched for \(network.map { "Wi-Fi “\($0)”" } ?? "this network").")
+            } else {
+                Notify.post(title: "\(network.map { "Wi-Fi “\($0)”" } ?? "This network") uses profile \(profile)",
+                            body: "Choose it in Profiles (switching on its own needs passwordless mode).")
+            }
+        }
+        WiFiWatcher.shared.start()
+    }
+
+    @objc func showTraffic() { TrafficWindow.show() }
+
+    @objc func setWiFiRule(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        var r = WiFiProfiles.rules
+        if r[pair[0]] == pair[1] { r[pair[0]] = nil } else { r[pair[0]] = pair[1] }
+        WiFiProfiles.rules = r
+        Log.info("Wi-Fi profiles: \(pair[0] == WiFiProfiles.other ? "other networks" : pair[0]) → \(r[pair[0]] ?? "none")")
+        WiFiWatcher.shared.start()
+        WiFiWatcher.shared.apply(reason: "rule changed", force: true)
     }
 
     func autoConnect(reason: String) {
@@ -278,7 +311,12 @@ extension AppDelegate {
     }
 
     @objc func activateProfile(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String, let members = Profiles.all[name] else { return }
+        guard let name = sender.representedObject as? String else { return }
+        switchToProfile(name)
+    }
+
+    func switchToProfile(_ name: String) {
+        guard let members = Profiles.all[name] else { return }
         let tunnels = listTunnels()
         let down = tunnels.filter { $0.isUp && !members.contains($0.name) }
         let up = tunnels.filter { !$0.isUp && members.contains($0.name) }

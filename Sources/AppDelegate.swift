@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Log.info("WGToggle \(v) started; tunnels: \(listTunnels().map(\.name).joined(separator: ", "))")
         Helper.uiMode = true
         OVPNSession.reauthAsker.set(ovpnAsker())   // a server asking a running tunnel to log in again
+        if !demoMode { DispatchQueue.main.asyncAfter(deadline: .now() + 3) { MainActor.assumeIsolated { self.setupWiFiProfiles() } } }
         Notify.setup()
         installMainMenu()
         Dock.apply()
@@ -72,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if CommandLine.arguments.contains("--show-logs") { MainActor.assumeIsolated { LogExplorer.show() } }
         if CommandLine.arguments.contains("--show-inspector") { NetworkInspector.show() }
+        if CommandLine.arguments.contains("--show-traffic") { TrafficWindow.show() }
         if CommandLine.arguments.contains("--show-about") { showAbout() }
         // README screenshots: open the menu bar menu programmatically.
         if CommandLine.arguments.contains("--show-menu") {
@@ -100,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func applicationWillTerminate(_ note: Notification) { Log.info("WGToggle quit") }
+    func applicationWillTerminate(_ note: Notification) { TrafficHistory.shared.flush(); Log.info("WGToggle quit") }
 
     // Rebuild the menu each time it opens so status is always current.
     func menuNeedsUpdate(_ menu: NSMenu) { buildMenu() }

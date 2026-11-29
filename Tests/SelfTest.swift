@@ -457,6 +457,42 @@ do {
     check(uapiReply("errno=22\n\n") == nil, "UAPI error reported")
 }
 
+print("traffic history")
+do {
+    var s = TrafficStore()
+    let now = Date()
+    s.add("dev", rx: 5_000, tx: 1_000, at: now, countFromZero: false)
+    check(s.total("dev", days: 1) == (0, 0), "a tunnel already up at launch: first sample is only a baseline")
+    s.add("dev", rx: 8_000, tx: 1_500, at: now, countFromZero: false)
+    check(s.total("dev", days: 1) == (3_000, 500), "deltas between samples are counted")
+    s.add("dev", rx: 200, tx: 100, at: now, countFromZero: false)
+    check(s.total("dev", days: 1) == (3_200, 600), "counters that restarted (reconnect) count from zero")
+    s.wentDown("prod")
+    s.add("prod", rx: 700, tx: 70, at: now, countFromZero: true)
+    check(s.total("prod", days: 1) == (700, 70), "a tunnel that came up while watched counts from zero")
+    let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
+    s.add("dev", rx: 1_200, tx: 600, at: yesterday, countFromZero: false)
+    let series = s.series("dev", days: 3, now: now)
+    check(series.count == 3 && series[1].rx == 1_000 && series[2].rx == 3_200 && series[0].rx == 0, "per-day series, oldest first, empty days as 0")
+    let old = Calendar.current.date(byAdding: .day, value: -120, to: now)!
+    s.days["dev"]?[TrafficStore.dayKey(old)] = .init(rx: 1, tx: 1)
+    s.prune(now: now)
+    check(s.days["dev"]?[TrafficStore.dayKey(old)] == nil && s.days["dev"]?[TrafficStore.dayKey(now)] != nil, "older than 90 days pruned")
+    let d = try! JSONEncoder().encode(s)
+    check((try? JSONDecoder().decode(TrafficStore.self, from: d)) == s, "history round-trips through JSON")
+}
+
+print("profiles by Wi-Fi")
+do {
+    let profiles: Set<String> = ["Work", "Home"]
+    let rules = ["Office-5G": "Work", "Casa": "Home", WiFiProfiles.other: "Home", "Old": "Deleted"]
+    check(WiFiProfiles.profile(for: "Office-5G", rules: rules, profiles: profiles) == "Work", "a network's own rule")
+    check(WiFiProfiles.profile(for: "Cafe", rules: rules, profiles: profiles) == "Home"
+          && WiFiProfiles.profile(for: nil, rules: rules, profiles: profiles) == "Home", "other networks (and no Wi-Fi) use the fallback rule")
+    check(WiFiProfiles.profile(for: "Old", rules: ["Old": "Deleted"], profiles: profiles) == nil, "a rule for a deleted profile does nothing")
+    check(WiFiProfiles.profile(for: "Cafe", rules: ["Casa": "Home"], profiles: profiles) == nil, "no fallback rule: unknown networks change nothing")
+}
+
 print("restart backoff")
 let now = Date()
 check(restartDelay(previous: [], now: now) == 10, "first restart after 10s")

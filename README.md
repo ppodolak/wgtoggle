@@ -226,6 +226,10 @@ The rules follow each tunnel's interface as it connects and disconnects, and in 
 
 **Private keys in the Keychain** (Settings, or `wgtoggle keys on`): configs keep a marker instead of the key. Moving keys is all or nothing; `wgtoggle keys` shows where each config's key lives. Not used in passwordless mode: those configs are root-owned and only root can read them.
 
+**Profiles by Wi-Fi** (Profiles → Switch by Wi-Fi, or `wgtoggle wifi set "Office-5G" Work`): joining a network switches to the profile you chose for it; one profile can also be set for all other networks (`wgtoggle wifi other Home`). In passwordless mode it switches on its own, otherwise a notification says which profile fits. macOS only tells apps the Wi-Fi name with Location access, so the first rule asks for it; your location itself is never used.
+
+**Traffic history** (menu → Traffic History…, or `wgtoggle traffic [NAME] [--days N] [--json]`): received and sent bytes per tunnel per day, for the last 90 days, recorded from the counters the app already reads. Stored only on your Mac (`~/Library/Application Support/WGToggle/traffic.json`).
+
 ## Command line
 
 The Homebrew cask also installs `wgtoggle`:
@@ -415,8 +419,12 @@ Ideas being considered, roughly in order. Suggestions welcome in [issues](https:
 - [x] Root-owned tool copies without passwordless mode (**Settings → Use Root-Owned VPN Tools**)
 - [x] Per-peer health for configs with several peers (passwordless mode)
 - [x] IPv6 overlap and `::/0` checks
-- [ ] Profiles by Wi-Fi network
-- [ ] Traffic history per tunnel
+- [x] OpenVPN next to WireGuard, with every login type
+- [x] No wg-quick: WGToggle's own WireGuard core on top of wireguard-go
+- [x] Kill switch per tunnel (private networks or full tunnel), multi-hop, keys in the Keychain
+- [x] Siri and Shortcuts actions, `wgtoggle://` links
+- [x] Profiles by Wi-Fi network
+- [x] Traffic history per tunnel
 - [ ] Developer ID signing and notarization, then a proper privileged helper (SMAppService + XPC) instead of sudo
 
 ## Support

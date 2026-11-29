@@ -227,7 +227,7 @@ final class HealthMonitor: @unchecked Sendable {
 }
 
 func formatBytes(_ b: UInt64) -> String {
-    ByteCountFormatter.string(fromByteCount: Int64(b), countStyle: .binary)
+    ByteCountFormatter.string(fromByteCount: Int64(clamping: b), countStyle: .binary)
 }
 
 func formatAgo(_ d: Date) -> String {

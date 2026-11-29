@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+- **Profiles by Wi-Fi network**: tie a profile to a Wi-Fi network (or to all other networks) and WGToggle switches when you join it (on its own in passwordless mode, otherwise with a notification). Menu → Profiles → Switch by Wi-Fi, or `wgtoggle wifi`.
+- **Traffic history per tunnel**: daily received/sent totals for 90 days, as a chart (menu → Traffic History…) and `wgtoggle traffic [NAME] [--days N] [--json]`.
+- Shell completions cover every command.
+
 ### Security
 - **Kill switch** rules are bound to each protected tunnel's own interface: its traffic can't leave over Wi-Fi, Ethernet or another VPN, and a narrower protected network is blocked even inside a broader tunnel. Rules don't name physical interfaces, so adapters plugged in later are covered.
 - **Full-tunnel kill switch**: a protected tunnel that routes everything (`0.0.0.0/0`, `::/0`) now blocks all other traffic (IPv4 and IPv6) except LAN, loopback and the VPN servers; before, such routes were skipped. Private-network tunnels behave as before.

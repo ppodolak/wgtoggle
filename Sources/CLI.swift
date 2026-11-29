@@ -25,6 +25,9 @@ enum CLI {
           health                run every configured check now (exit 1 if one fails, 4 if a state is unknown)
           version               app, wireguard-go and helper versions
           genkey | pubkey       WireGuard keys (pubkey reads a private key on stdin)
+          traffic [NAME] [--days N] [--json]   traffic per day (recorded by the app)
+          wifi [status] | set NETWORK PROFILE | other PROFILE | clear NETWORK|--other
+                                switch profiles by Wi-Fi network
           diagnose              status plus app settings (no keys are printed)
 
         Exit codes: 0 ok, 1 failed or problems found (profile: previous tunnels restored),
@@ -113,6 +116,53 @@ enum CLI {
             return 0
         case "import":
             return importConfig(rest)
+        case "traffic":
+            // traffic [NAME] [--days N] [--json]
+            var days = 7, json = false, name: String?
+            var it = rest.makeIterator()
+            while let a = it.next() {
+                switch a {
+                case "--json": json = true
+                case "--days": guard let v = it.next().flatMap(Int.init), (1...90).contains(v) else { fputs("wgtoggle traffic: --days 1-90\n", stderr); return 2 }; days = v
+                default: name = a
+                }
+            }
+            let store = TrafficHistory.load()
+            let names = name.map { [$0] } ?? store.days.keys.sorted()
+            if json {
+                let out = names.map { n -> [String: Any] in
+                    ["name": n, "days": store.series(n, days: days).map { ["date": $0.day, "rxBytes": $0.rx, "txBytes": $0.tx] }]
+                }
+                print(String(decoding: (try? JSONSerialization.data(withJSONObject: ["tunnels": out], options: [.prettyPrinted, .sortedKeys])) ?? Data(), as: UTF8.self))
+                return 0
+            }
+            if names.isEmpty { print("no traffic recorded yet (the app records it while tunnels are up)"); return 0 }
+            for n in names {
+                let t = store.total(n, days: days)
+                print("\(n): last \(days) days ↓ \(formatBytes(t.rx)) ↑ \(formatBytes(t.tx))")
+                for d in store.series(n, days: days) where d.rx + d.tx > 0 { print("  \(d.day)  ↓ \(formatBytes(d.rx))  ↑ \(formatBytes(d.tx))") }
+            }
+            return 0
+        case "wifi":
+            // wifi [status] | set NETWORK PROFILE | other PROFILE | clear NETWORK|--other
+            var r = WiFiProfiles.rules
+            switch rest.first ?? "status" {
+            case "status":
+                if r.isEmpty { print("no Wi-Fi rules") }
+                for (k, v) in r.sorted(by: { $0.key < $1.key }) { print("\(k == WiFiProfiles.other ? "other networks" : "“\(k)”") → \(v)") }
+                return 0
+            case "set" where rest.count == 3, "other" where rest.count == 2:
+                let net = rest[0] == "set" ? rest[1] : WiFiProfiles.other, p = rest[0] == "set" ? rest[2] : rest[1]
+                guard Profiles.all[p] != nil else { fputs("wgtoggle wifi: no profile named \(p)\n", stderr); return 2 }
+                r[net] = p; WiFiProfiles.rules = r
+                print("\(net == WiFiProfiles.other ? "other networks" : "“\(net)”") → \(p) (the app switches when you join it)")
+                return 0
+            case "clear" where rest.count == 2:
+                r[rest[1] == "--other" ? WiFiProfiles.other : rest[1]] = nil; WiFiProfiles.rules = r
+                return 0
+            default:
+                fputs("usage: wgtoggle wifi [status] | set NETWORK PROFILE | other PROFILE | clear NETWORK|--other\n", stderr); return 2
+            }
         case "genkey":
             print(WGKeys.generate()); return 0
         case "pubkey":
