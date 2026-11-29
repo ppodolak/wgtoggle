@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.18.0 - 2026-11-29
+
 ### Added
 - **Profiles by Wi-Fi network**: tie a profile to a Wi-Fi network (or to all other networks) and WGToggle switches when you join it (on its own in passwordless mode, otherwise with a notification). Menu → Profiles → Switch by Wi-Fi, or `wgtoggle wifi`.
 - **Traffic history per tunnel**: daily received/sent totals for 90 days, as a chart (menu → Traffic History…) and `wgtoggle traffic [NAME] [--days N] [--json]`.
