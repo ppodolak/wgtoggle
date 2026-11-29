@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.19.0 - 2026-11-29
+
 ### Security
 - Kill switch rules are stateless, and loading them cuts existing connections to protected networks: a connection opened earlier can't keep flowing (tested with a live TCP connection on real pf).
 - The kill switch check compares a fingerprint of the rules pf really holds and checks the `com.apple/*` anchors are evaluated, instead of only counting rules. `wgtoggle killswitch verify` runs it on demand.
