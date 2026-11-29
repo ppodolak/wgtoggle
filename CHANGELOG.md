@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.20.0 - 2026-11-29
+
 ### Security
 - **Verified tool copies**: the passwordless helper's `wireguard-go`, `openvpn` and openvpn's libraries come from Homebrew's official bottles, checked against the SHA-256 Homebrew's API publishes, instead of the user-writable local Homebrew folder. The source is recorded in `PROVENANCE` and shown by `wgtoggle version`; offline installs fall back visibly.
 - Kill switch: VPN servers are only allowed on their protocol and port; outside a full tunnel, ICMPv6 is limited to neighbour discovery and router solicitation.
