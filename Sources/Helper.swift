@@ -55,7 +55,7 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 13 ;;
+      version) echo 14 ;;
       dns-repair)
         # split-DNS resolvers, then global DNS (a config's DNS =) left behind by a crash or reboot
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c '/bin/bash -c "$1"; "$0" wgcore dns-repair' "$H/wgtoggle-root" \#(shellQuote(SplitDNS.repairScript())) ;;
@@ -72,6 +72,10 @@ enum Helper {
           check_conf
           grep -iE '^[[:space:]]*(\[Interface\]|\[Peer\]|Address|AllowedIPs|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*(=|$)' "$conf" || true
         fi ;;
+      ovpn-identity)
+        # Keychain account for a root-owned config: hashes of public material only (servers, CA, client cert)
+        check_ovpn
+        exec "$H/wgtoggle-root" ovpnidentity "$conf" ;;
       ovpn-up)
         # Start a root-owned OpenVPN config; the management socket goes to the user who ran sudo.
         check_ovpn
@@ -309,7 +313,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 13
+    static let currentVersion = 14
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false
@@ -483,4 +487,5 @@ final class LockedBox<T>: @unchecked Sendable {
     private var value: T?
     func set(_ v: T) { lock.lock(); value = v; lock.unlock() }
     func get() -> T? { lock.lock(); defer { lock.unlock() }; return value }
+    func clear() { lock.lock(); value = nil; lock.unlock() }
 }

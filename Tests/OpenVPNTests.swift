@@ -146,19 +146,83 @@ func runOpenVPNTests() {
         Thread.sleep(forTimeInterval: 0.2)
         check(box.get() == .cancelled && waited < 3 && srv.received.contains("signal SIGTERM"), "cancel stops a connect within a second")
     }
-    do {   // a running tunnel asked to log in again is answered on the shared session during a status query
-        let srv = FakeManagement(script: ["<hold release", connected, "<state off", "<state", ">PASSWORD:Need 'Auth' username/password",
-                                          "1700000000,CONNECTED,SUCCESS,10.77.0.2,,", "END", "<load-stats",
-                                          "SUCCESS: nclients=0,bytesin=5,bytesout=7"])
-        check(OpenVPN.connect("wgreauth", ask: { _ in nil }, timeout: 5, socket: srv.path) == .connected, "connect before re-authentication")
-        OVPNSession.reauthAsker.set { _ in OVPNAnswer(username: "bob", password: "again") }
-        let q = OpenVPN.query("wgreauth", socket: srv.path)
+    do {   // re-authentication on a running tunnel: kept pending without an asker, answered off the status path
+        let stats = "SUCCESS: nclients=0,bytesin=5,bytesout=7", stale = "SUCCESS: 'Auth' password entered, but not yet verified"
+        let srv = FakeManagement(script: ["<hold release", connected, "<state off",
+                                          "<state", ">PASSWORD:Need 'Auth' username/password", stale, "1700000000,CONNECTED,SUCCESS,10.77.0.2,,", "END",
+                                          "<load-stats", stale, stats,
+                                          "<state", "1700000000,CONNECTED,SUCCESS,10.77.0.2,,", "END", "<load-stats", stats,   // broker
+                                          "<state", "1700000000,CONNECTED,SUCCESS,10.77.0.2,,", "END", "<load-stats", stats,   // during the dialog
+                                          "<password"])
+        let name = "wgreauth\(Int.random(in: 100...999))"
+        check(OpenVPN.connect(name, ask: { _ in nil }, timeout: 5, socket: srv.path) == .connected, "connect before re-authentication")
+        OVPNSession.reauthAsker.clear()   // nobody to ask yet
+        let s = OVPNSession.existing(srv.path)!
+        let held = OVPNSession.tryLock(name)
+        check(held == nil, "the session holds the per-user lock (other WGToggle processes use the broker)")
+        let q = s.status()
+        check(q == OpenVPN.Status(state: "CONNECTED", localIP: "10.77.0.2", rx: 5, tx: 7, since: Date(timeIntervalSince1970: 1700000000)),
+              "status skips late acknowledgements of earlier commands (\(String(describing: q)))")
+        // the login question was consumed by the status query: it must be kept until someone can answer it
+        check(FileManager.default.fileExists(atPath: OVPNSession.pendingPath(name)), "unanswered re-login request kept pending")
+        // another process asks the holder over the broker
+        let r = OVPNBroker.request(name, "query")
+        check(r?.hasPrefix("OK {") == true && OVPNBroker.request(name, "ping") == "OK", "broker answers other processes (\(r ?? "nil"))")
+        // an asker appears: the pending request is answered in the background; status isn't blocked by the dialog
+        let asked = LockedBox<Date>()
+        OVPNSession.reauthAsker.set { _ in asked.set(Date()); Thread.sleep(forTimeInterval: 1.5); return OVPNAnswer(username: "bob", password: "again") }
+        s.startAuthTask(OVPNSession.reauthAsker.get()!)
         Thread.sleep(forTimeInterval: 0.3)
-        check(q?.state == "CONNECTED" && q?.rx == 5 && q?.tx == 7, "status over the kept session")
-        check(srv.received.contains("password \"Auth\" \"again\"") && srv.received.filter { $0 == "hold release" }.count == 1, "server re-authentication answered; one connection for login and status")
-        OVPNSession.existing(srv.path)?.close()
-        OVPNSession.reauthAsker.set { _ in nil }
+        let t0 = Date()
+        _ = s.status()
+        check(asked.get() != nil && Date().timeIntervalSince(t0) < 1, "status isn't held up by an open login dialog")
+        Thread.sleep(forTimeInterval: 1.8)
+        check(srv.received.contains("password \"Auth\" \"again\"") && !FileManager.default.fileExists(atPath: OVPNSession.pendingPath(name)),
+              "pending re-authentication answered once someone could ask")
+        s.close()
+        check(OVPNSession.tryLock(name).map { fd -> Bool in flock(fd, LOCK_UN); close(fd); return true } == true, "closing releases the lock")
+        OVPNSession.reauthAsker.clear()
     }
+    do {   // close, status and stop at the same time (ThreadSanitizer run in CI)
+        let srv = FakeManagement(script: ["<hold release", connected] + Array(repeating: ["<state", "1,CONNECTED,SUCCESS,10.77.0.2,,", "END"], count: 20).flatMap { $0 })
+        _ = OpenVPN.connect("wgrace", ask: { _ in nil }, timeout: 5, socket: srv.path)
+        let s = OVPNSession.existing(srv.path)
+        let g = DispatchGroup()
+        for i in 0..<12 {
+            DispatchQueue.global().async(group: g) {
+                switch i % 3 { case 0: _ = s?.status(); case 1: s?.requestStop(); default: if i > 6 { s?.close() } }
+            }
+        }
+        check(g.wait(timeout: .now() + 20) == .success, "concurrent status/stop/close finish without deadlock")
+        s?.close()
+    }
+
+    print("openvpn: credentials")
+    do {
+        let base = "client\nremote vpn.example 1194\nproto udp\n<ca>\nCA-ONE\n</ca>\n"
+        let acc = Credentials.account(forConfig: base)
+        check(acc == Credentials.account(forConfig: "# renamed\n" + base.replacingOccurrences(of: "remote vpn.example", with: "remote VPN.example")), "same server and trust: same login")
+        check(acc != Credentials.account(forConfig: base.replacingOccurrences(of: "CA-ONE", with: "CA-TWO")), "another CA: another login")
+        check(acc != Credentials.account(forConfig: base + "<cert>\nME\n</cert>\n") && acc != Credentials.account(forConfig: base + "remote-cert-tls server\n"),
+              "client certificate and verification policy are part of the identity")
+        check(acc != Credentials.account(forConfig: base + "# wgtoggle-login: work\n"), "a login label keeps two accounts on one server apart")
+        let n = "wgcred\(Int.random(in: 1000...9999))", newAcc = "login-" + String(repeating: "a", count: 28) + "\(Int.random(in: 1000...9999))"
+        check(Credentials.save(n, username: "u", password: "p") && Credentials.save(n, username: "u2", password: "p2")
+              && Credentials.load(n)! == ("u2", "p2"), "save updates in place and is verified")
+        Credentials.migrate(from: [n], to: newAcc)
+        check(Credentials.load(newAcc)! == ("u2", "p2") && Credentials.load(n) == nil, "migration moves the login, then removes the old one")
+        Credentials.forget(newAcc); Credentials.forget(n)
+    }
+
+    print("openvpn: daemon identity rule")
+    let w = Date()
+    check(OpenVPN.isOurDaemon(comm: "openvpn", path: "/opt/homebrew/Cellar/openvpn/2.6.12/sbin/openvpn", uid: 0, started: w.addingTimeInterval(-0.2), pidWritten: w, dropsPrivileges: false), "our daemon")
+    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: "/opt/homebrew/Cellar/openvpn/2.6.12/sbin/openvpn", uid: 0, started: w.addingTimeInterval(1.5), pidWritten: w, dropsPrivileges: false),
+          "a process started after the PID file was written (reused PID, or a fast restart's stale file) isn't ours")
+    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: "/tmp/openvpn", uid: 0, started: w, pidWritten: w, dropsPrivileges: false), "an openvpn from an unexpected path isn't ours")
+    check(!OpenVPN.isOurDaemon(comm: "openvpn", path: "/usr/local/sbin/openvpn", uid: 501, started: w, pidWritten: w, dropsPrivileges: false)
+          && OpenVPN.isOurDaemon(comm: "openvpn", path: "/usr/local/sbin/openvpn", uid: 65534, started: w, pidWritten: w, dropsPrivileges: true),
+          "owner must be root unless the config drops privileges")
 
     print("openvpn: pushed DNS script")
     let base = NSTemporaryDirectory() + "ovpndns-\(UUID().uuidString.prefix(6))"

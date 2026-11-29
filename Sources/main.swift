@@ -8,6 +8,9 @@ if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "wgcore" {
 if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "ovpncheck" {
     exit(OpenVPN.checkMain(Array(CommandLine.arguments.dropFirst(2))))
 }
+if CommandLine.arguments.count > 1 && CommandLine.arguments[1] == "ovpnidentity" {
+    exit(Credentials.identityMain(Array(CommandLine.arguments.dropFirst(2))))
+}
 // Command line: `WGToggle cli <command>` (the `wgtoggle` wrapper) or `WGToggle --diagnose`.
 if let i = CommandLine.arguments.firstIndex(of: "cli") {
     exit(CLI.run(Array(CommandLine.arguments[(i + 1)...])))

@@ -205,18 +205,62 @@ enum OpenVPN {
         return (out.joined(separator: "\n"), missing)
     }
 
+    /// Inline blocks (`<ca>`…`</ca>`) by tag, bodies trimmed. `<connection>` isn't a file block and is skipped.
+    static func inlineBlocks(_ conf: String) -> [String: String] {
+        var out: [String: String] = [:], cur: String?, body: [String] = []
+        for raw in conf.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if let c = cur {
+                if line.lowercased() == "</\(c)>" { out[c] = body.joined(separator: "\n"); cur = nil; body = [] } else { body.append(line) }
+                continue
+            }
+            if line.hasPrefix("<"), line.hasSuffix(">"), !line.hasPrefix("</") {
+                let tag = line.dropFirst().dropLast().lowercased()
+                if tag != "connection" { cur = tag }
+            }
+        }
+        return out
+    }
+
     // MARK: Runtime state
 
+    /// Where an openvpn WGToggle starts lives: the helper's root-owned copy, or Homebrew's (any version in its
+    /// Cellar, so a daemon started before `brew upgrade` is still recognised).
+    static func isExpectedBinary(_ path: String) -> Bool {
+        let p = (path as NSString).resolvingSymlinksInPath
+        return p == "\(Helper.dir)/openvpn" || ["/opt/homebrew/Cellar/openvpn/", "/usr/local/Cellar/openvpn/"].contains { p.hasPrefix($0) }
+            || ["/opt/homebrew/sbin/openvpn", "/usr/local/sbin/openvpn"].contains(p)
+    }
+
+    /// The identity rule (pure, tested): openvpn from an expected path, owned by root unless the config drops
+    /// privileges (`user`), started no later than a second after its PID file was written (openvpn writes it
+    /// itself right after starting; a reused PID belongs to a process that started later).
+    static func isOurDaemon(comm: String, path: String?, uid: uid_t, started: Date, pidWritten: Date, dropsPrivileges: Bool) -> Bool {
+        guard comm == "openvpn", let path, isExpectedBinary(path), uid == 0 || dropsPrivileges else { return false }
+        return started <= pidWritten.addingTimeInterval(1)
+    }
+
     /// PID of the openvpn daemon WGToggle started for this tunnel, or nil. A PID file alone isn't proof: macOS
-    /// reuses PIDs, so the process must be called openvpn and must have started before the PID file was written.
+    /// reuses PIDs, so the process itself is checked (name, executable, owner, start time).
     static func daemonPID(_ name: String) -> pid_t? {
         let path = pidPath(name)
         guard let s = try? String(contentsOfFile: path, encoding: .utf8),
               let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1,
-              let written = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date else { return nil }
-        guard let (comm, started) = processInfo(pid) else { return nil }
-        guard comm == "openvpn", started <= written.addingTimeInterval(2) else { return nil }
-        return pid
+              let written = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date,
+              let p = processInfo(pid) else { return nil }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let exe = proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : nil
+        let uid = processUID(pid) ?? 0
+        let drops = uid != 0 && (listTunnels().first { $0.name == name && $0.isOpenVPN }.flatMap(configText).map { c in
+            directives(c).contains { $0[0] == "user" } } ?? false)
+        return isOurDaemon(comm: p.comm, path: exe, uid: uid, started: p.started, pidWritten: written, dropsPrivileges: drops) ? pid : nil
+    }
+
+    static func processUID(_ pid: pid_t) -> uid_t? {
+        var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+        return info.kp_eproc.e_ucred.cr_uid
     }
 
     static func isRunning(_ name: String) -> Bool { daemonPID(name) != nil }
@@ -227,41 +271,27 @@ enum OpenVPN {
         return !isRunning(name)
     }
 
-    struct Status { var state: String; var localIP: String?; var rx: UInt64 = 0; var tx: UInt64 = 0; var since: Date? }
+    struct Status: Codable, Equatable { var state: String; var localIP: String?; var rx: UInt64 = 0; var tx: UInt64 = 0; var since: Date? }
 
-    /// Current state and counters over the tunnel's shared management session (blocking, short timeout; call off
-    /// the main thread). nil while a login is in progress on it. Also answers a server's re-authentication request
-    /// when the app has set `OVPNSession.reauthAsker`.
+    /// Current state and counters (blocking, short timeout; call off the main thread). Uses this process's
+    /// session for the tunnel, or asks the WGToggle process that holds it (the app, or a CLI mid-connect).
+    /// nil while a login is in progress.
     static func query(_ name: String, timeout: TimeInterval = 3, socket: String? = nil) -> Status? {
         let path = socket ?? socketPath(name)
-        guard FileManager.default.fileExists(atPath: path), let s = OVPNSession.open(name, path: path, wait: 0) else { return nil }
-        let result: Status?? = s.with(wait: false) { m, login in
-            func notify(_ line: String) { s.reauth(line, m, &login) }
-            guard let stateLines = m.command("state", onNotify: { notify($0) }),
-                  let last = stateLines.last(where: { $0.first?.isNumber == true }) else { return nil }
-            let f = last.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-            var st = Status(state: f.count > 1 ? f[1] : "UNKNOWN", localIP: f.count > 3 && !f[3].isEmpty ? f[3] : nil)
-            if let t = TimeInterval(f[0]) { st.since = Date(timeIntervalSince1970: t) }
-            if let stats = m.command("load-stats", multiline: false, onNotify: { notify($0) })?.first {
-                for kv in stats.replacingOccurrences(of: "SUCCESS: ", with: "").split(separator: ",") {
-                    let p = kv.split(separator: "=")
-                    if p.count == 2, p[0] == "bytesin" { st.rx = UInt64(p[1]) ?? 0 }
-                    if p.count == 2, p[0] == "bytesout" { st.tx = UInt64(p[1]) ?? 0 }
-                }
-            }
-            return st
-        }
-        guard let result else { return nil }   // busy logging in
-        if result == nil { s.close() }        // dead, or another process holds the socket: reconnect next time
-        return result
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        if let s = OVPNSession.open(name, path: path, wait: 0) { return s.status() }
+        guard let reply = OVPNBroker.request(name, "query"), reply.hasPrefix("OK "),
+              let st = try? JSONDecoder().decode(Status.self, from: Data(reply.dropFirst(3).utf8)) else { return nil }
+        return st
     }
 
-    /// Polite stop over the management session (no root). true when the daemon is gone.
-    static func stop(_ name: String, timeout: TimeInterval = 10) -> Bool {
+    /// Polite stop over the management session (no root), through whichever WGToggle process holds it.
+    /// true when the daemon is gone.
+    static func stop(_ name: String, timeout: TimeInterval = 10, socket: String? = nil) -> Bool {
         guard isRunning(name) else { return true }
-        let path = socketPath(name)
-        OVPNSession.existing(path)?.cancel()   // a login in progress sends SIGTERM itself within a second
-        if let s = OVPNSession.open(name, path: path, wait: 2) { _ = s.with(wait: false) { m, _ in m.send("signal SIGTERM") } }
+        let path = socket ?? socketPath(name)
+        if let s = OVPNSession.open(name, path: path, wait: 2) { s.requestStop() }
+        else { _ = OVPNBroker.request(name, "stop") }
         let gone = waitGone(name, timeout)
         if gone { OVPNSession.existing(path)?.close() }
         return gone
@@ -453,61 +483,114 @@ final class ManagementClient: @unchecked Sendable {
         }
     }
 
-    /// Sends a command and collects its reply: up to "END" (multiline) or the first SUCCESS/ERROR line.
-    /// Real-time notifications (">…") arriving meanwhile go to `onNotify`.
-    func command(_ cmd: String, multiline: Bool = true, onNotify: (String) -> Void = { _ in }) -> [String]? {
+    /// Sends a command and returns its reply. Notifications (">…") go to `onNotify`; any other line that isn't
+    /// this command's reply (a late acknowledgement of an earlier command, such as "SUCCESS: 'Auth' password
+    /// entered, but not yet verified") is skipped: `accept` says what this command's reply lines look like.
+    /// Multiline replies end with "END".
+    func command(_ cmd: String, multiline: Bool = true, accept: (String) -> Bool = { _ in true },
+                 onNotify: (String) -> Void = { _ in }) -> [String]? {
         while let l = readLine(timeout: 0) { if l.hasPrefix(">") { onNotify(l) } }   // whatever arrived since last time
         guard send(cmd) else { return nil }
         var lines: [String] = []
         while let l = readLine() {
             if l.hasPrefix(">") { onNotify(l); continue }
-            if l.hasPrefix("ERROR:") { return nil }
-            if !multiline { return [l] }
-            if l == "END" { return lines }
-            lines.append(l)
+            if l.hasPrefix("ERROR:") && lines.isEmpty { return nil }
+            if multiline {
+                if l == "END" { return lines }
+                if accept(l) { lines.append(l) }
+            } else if accept(l) {
+                return [l]
+            }
         }
         return nil
     }
+
+    /// Still connected? (Peeks without consuming anything; a closed peer reads as EOF.)
+    func isAlive() -> Bool {
+        guard fd >= 0, !closed else { return false }
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard poll(&pfd, 1, 0) == 1 else { return true }
+        if pfd.revents & Int16(POLLHUP | POLLERR) != 0 { return false }
+        var byte: UInt8 = 0
+        return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) != 0
+    }
 }
 
-/// One management connection per tunnel, shared by login, status queries and stop: OpenVPN serves one client at
-/// a time, so separate connections would queue behind each other. It stays open after connecting, which also
-/// lets a server's later re-authentication request be answered.
+/// One management connection per tunnel, for every WGToggle process of this user: OpenVPN serves one client at a
+/// time, so the process that has the connection (the app, or a CLI while it connects) holds a per-user lock file
+/// and answers the others over a private broker socket (`query`, `stop`, `ping`), instead of them queueing
+/// behind it on the management socket. The connection stays open after connecting, so a server's later
+/// re-authentication request is seen; it's kept in a pending file until a process that can ask the user answers
+/// it, and answered off the query path, so status updates continue while a login dialog is open.
 final class OVPNSession: @unchecked Sendable {
     private static let registry = NSLock()
     nonisolated(unsafe) private static var all: [String: OVPNSession] = [:]   // by socket path; guarded by registry
     /// Answers logins when a server re-authenticates a running tunnel (the app puts its dialogs here).
     static let reauthAsker = LockedBox<OVPNAsker>()
+    /// Per-user coordination files (0700): NAME.lock, NAME.broker, NAME.pending.
+    static let userDir = NSHomeDirectory() + "/Library/Caches/WGToggle/ovpn"
+    static func lockPath(_ name: String) -> String { "\(userDir)/\(name).lock" }
+    static func brokerPath(_ name: String) -> String { "\(userDir)/\(name).broker" }
+    static func pendingPath(_ name: String) -> String { "\(userDir)/\(name).pending" }
 
     let name: String, path: String
     private let client: ManagementClient
-    private let lock = NSLock()            // one conversation at a time
-    private var login: OVPNLogin           // guarded by lock
-    private var cancelled = false          // guarded by registry
-    private var loggingIn = false          // guarded by registry
+    private let lock = NSLock()             // the management conversation and the socket's lifetime
+    private var login: OVPNLogin            // first connect; guarded by lock
+    private var reauthLogin: OVPNLogin      // re-authentication; only touched by the (single) auth task
+    private let lockFD: Int32
+    private var brokerFD: Int32 = -1        // guarded by registry
+    private var cancelled = false, loggingIn = false, authBusy = false, isClosed = false   // guarded by registry
 
-    private init(name: String, path: String, client: ManagementClient) {
-        self.name = name; self.path = path; self.client = client
+    private init(name: String, path: String, client: ManagementClient, lockFD: Int32) {
+        self.name = name; self.path = path; self.client = client; self.lockFD = lockFD
         login = OVPNLogin(name: name, account: "")
+        reauthLogin = OVPNLogin(name: name, account: "")
     }
 
-    /// The tunnel's session, connecting if needed (retrying for up to `wait` seconds).
+    /// Takes the per-user lock for this tunnel without waiting; the open descriptor, or nil if another process
+    /// (or another session in this one) has it.
+    static func tryLock(_ name: String) -> Int32? {
+        try? FileManager.default.createDirectory(atPath: userDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = Darwin.open(lockPath(name), O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return fd }
+        Darwin.close(fd)
+        return nil
+    }
+
+    /// This process's session for the tunnel, connecting if this process can take the lock (retrying for up
+    /// to `wait` seconds). nil if another WGToggle process holds it: use `OVPNBroker` then.
     static func open(_ name: String, path: String, wait: TimeInterval) -> OVPNSession? {
         if let s = existing(path) { return s }
         let deadline = Date().addingTimeInterval(wait)
-        var c = ManagementClient(path: path, timeout: 3)
-        while c == nil && Date() < deadline { Thread.sleep(forTimeInterval: 0.2); c = ManagementClient(path: path, timeout: 3) }
-        guard let c else { return nil }
-        registry.lock(); defer { registry.unlock() }
-        if let s = all[path] { c.close(); return s }
-        let s = OVPNSession(name: name, path: path, client: c)
-        all[path] = s
-        return s
+        while true {
+            if let fd = tryLock(name) {
+                var c = ManagementClient(path: path, timeout: 3)
+                while c == nil && Date() < deadline { Thread.sleep(forTimeInterval: 0.2); c = ManagementClient(path: path, timeout: 3) }
+                guard let c else { flock(fd, LOCK_UN); Darwin.close(fd); return nil }
+                registry.lock()
+                if let s = all[path] { registry.unlock(); c.close(); flock(fd, LOCK_UN); Darwin.close(fd); return s }
+                let s = OVPNSession(name: name, path: path, client: c, lockFD: fd)
+                all[path] = s
+                registry.unlock()
+                s.startBroker()
+                if let ask = reauthAsker.get(), FileManager.default.fileExists(atPath: pendingPath(name)) { s.startAuthTask(ask) }
+                return s
+            }
+            // Another process has it. A holder whose daemon went away lets go when asked.
+            if OVPNBroker.request(name, "ping", timeout: 1) == "GONE" { continue }
+            if Date() >= deadline { return nil }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
     }
 
     static func existing(_ path: String) -> OVPNSession? {
-        registry.lock(); defer { registry.unlock() }
-        guard let s = all[path], !s.client.closed else { all[path] = nil; return nil }
+        registry.lock()
+        let s = all[path]
+        registry.unlock()
+        guard let s else { return nil }
+        if !s.alive() { s.close(); return nil }
         return s
     }
 
@@ -515,7 +598,15 @@ final class OVPNSession: @unchecked Sendable {
     func with<T>(wait: Bool, _ body: (ManagementClient, inout OVPNLogin) -> T) -> T? {
         if wait { lock.lock() } else if !lock.try() { return nil }
         defer { lock.unlock() }
+        guard !client.closed || wait else { return nil }
         return body(client, &login)
+    }
+
+    /// Connection still usable? Checked under the conversation lock; a session in use counts as alive.
+    func alive() -> Bool {
+        guard lock.try() else { return true }
+        defer { lock.unlock() }
+        return client.isAlive()
     }
 
     func cancel() { Self.registry.lock(); cancelled = true; Self.registry.unlock() }
@@ -529,25 +620,161 @@ final class OVPNSession: @unchecked Sendable {
         return all.values.filter(\.loggingIn).sorted { $0.name < $1.name }
     }
 
+    /// Ends the session: waits for any conversation on the socket to finish (a login in progress gives up within
+    /// a second once cancelled), then closes it, stops the broker and releases the per-user lock.
     func close() {
         Self.registry.lock()
+        if isClosed { Self.registry.unlock(); return }
+        isClosed = true; cancelled = true
         if Self.all[path] === self { Self.all[path] = nil }
+        let b = brokerFD; brokerFD = -1
         Self.registry.unlock()
+        lock.lock()
         client.close()
+        lock.unlock()
+        if b >= 0 { shutdown(b, SHUT_RDWR); Darwin.close(b); unlink(Self.brokerPath(name)) }
+        flock(lockFD, LOCK_UN); Darwin.close(lockFD)
     }
 
-    /// A login question on an established tunnel (renegotiation, expired auth token, hold after a restart).
-    /// Only answered when someone can ask the user; otherwise it stays pending for a process that can.
-    func reauth(_ line: String, _ m: ManagementClient, _ login: inout OVPNLogin) {
-        guard line.hasPrefix(">PASSWORD:") || line.hasPrefix(">HOLD:"), let ask = Self.reauthAsker.get() else { return }
-        if login.account.isEmpty { login = OVPNLogin(name: name, account: Credentials.account(tunnelNamed: name)) }
-        Log.info("\(name): OpenVPN asks to log in again")
-        switch login.handle(line, m, ask: ask) {
-        case .authFailed?, .cancelled?:
-            Log.warn("\(name): re-authentication failed, stopping the tunnel")
-            _ = m.send("signal SIGTERM")
-        default: break
+    /// SIGTERM over the management connection; a login in progress sends it itself once cancelled.
+    func requestStop() {
+        cancel()
+        _ = with(wait: false) { m, _ in m.command("signal SIGTERM", multiline: false, accept: { $0.contains("signal") }) }
+    }
+
+    /// State and counters over this session; nil while it's busy (a login) or if the reply isn't valid.
+    func status() -> OpenVPN.Status? {
+        let result: (OpenVPN.Status?, Bool)? = with(wait: false) { m, _ -> (OpenVPN.Status?, Bool) in
+            let st = query(m)
+            return (st, st != nil || m.isAlive())
         }
+        guard let (st, alive) = result else { return nil }   // busy logging in
+        if !alive { close() }
+        return st
+    }
+
+    private func query(_ m: ManagementClient) -> OpenVPN.Status? {
+        func notify(_ line: String) { self.notification(line, m) }
+        guard let stateLines = m.command("state", accept: { $0.first?.isNumber == true }, onNotify: { notify($0) }),
+              let last = stateLines.last else { return nil }
+        let f = last.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        guard f.count > 1, let t = TimeInterval(f[0]) else { return nil }
+        var st = OpenVPN.Status(state: f[1], localIP: f.count > 3 && !f[3].isEmpty ? f[3] : nil)
+        st.since = Date(timeIntervalSince1970: t)
+        guard let stats = m.command("load-stats", multiline: false, accept: { $0.hasPrefix("SUCCESS: nclients=") }, onNotify: { notify($0) })?.first
+        else { return nil }
+        for kv in stats.dropFirst("SUCCESS: ".count).split(separator: ",") {
+            let p = kv.split(separator: "=")
+            if p.count == 2, p[0] == "bytesin" { st.rx = UInt64(p[1]) ?? 0 }
+            if p.count == 2, p[0] == "bytesout" { st.tx = UInt64(p[1]) ?? 0 }
+        }
+        return st
+    }
+
+    /// A notification on an established tunnel. A start hold is released; a login question is saved in the
+    /// pending file (so it's never lost, even if this process can't ask the user) and answered by the auth task.
+    private func notification(_ line: String, _ m: ManagementClient) {
+        if line.hasPrefix(">HOLD:") { _ = m.send("hold release"); return }
+        guard line.hasPrefix(">PASSWORD:") else { return }
+        Log.info("\(name): OpenVPN asks to log in again")
+        if let h = FileHandle(forWritingAtPath: Self.pendingPath(name)) ?? {
+            FileManager.default.createFile(atPath: Self.pendingPath(name), contents: nil, attributes: [.posixPermissions: 0o600])
+            return FileHandle(forWritingAtPath: Self.pendingPath(name))
+        }() {
+            h.seekToEndOfFile(); h.write(Data((line + "\n").utf8)); try? h.close()
+        }
+        if let ask = Self.reauthAsker.get() { startAuthTask(ask) }
+    }
+
+    private func takePending() -> String? {
+        let p = Self.pendingPath(name)
+        guard let text = try? String(contentsOfFile: p, encoding: .utf8) else { return nil }
+        var lines = text.split(separator: "\n").map(String.init)
+        guard !lines.isEmpty else { unlink(p); return nil }
+        let first = lines.removeFirst()
+        if lines.isEmpty { unlink(p) } else { try? (lines.joined(separator: "\n") + "\n").write(toFile: p, atomically: true, encoding: .utf8) }
+        return first
+    }
+
+    /// Answers pending login questions in the background: the dialog doesn't hold the management connection,
+    /// only each answer sent does.
+    func startAuthTask(_ ask: @escaping OVPNAsker) {
+        Self.registry.lock()
+        if authBusy || isClosed { Self.registry.unlock(); return }
+        authBusy = true
+        Self.registry.unlock()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { Self.registry.lock(); self.authBusy = false; Self.registry.unlock() }
+            let send: (String) -> Bool = { l in self.lock.lock(); defer { self.lock.unlock() }; return self.client.send(l) }
+            while let line = self.takePending() {
+                if self.reauthLogin.account.isEmpty { self.reauthLogin = OVPNLogin(name: self.name, account: Credentials.account(tunnelNamed: self.name)) }
+                switch self.reauthLogin.handle(line, send: send, ask: ask) {
+                case .authFailed?, .cancelled?:
+                    Log.warn("\(self.name): re-authentication failed, stopping the tunnel")
+                    _ = send("signal SIGTERM")
+                    return
+                default: break
+                }
+            }
+        }
+    }
+
+    // MARK: Broker (answers other WGToggle processes of this user)
+
+    private func startBroker() {
+        let p = Self.brokerPath(name)
+        unlink(p)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+        var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(p.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { Darwin.close(fd); return }
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes.map { UInt8(bitPattern: $0) }) }
+        let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        guard ok == 0, chmod(p, 0o600) == 0, listen(fd, 4) == 0 else { Darwin.close(fd); return }
+        Self.registry.lock(); brokerFD = fd; Self.registry.unlock()
+        let t = Thread { [weak self] in
+            while true {
+                let c = accept(fd, nil, nil)
+                guard c >= 0 else { return }
+                guard let self else { Darwin.close(c); return }
+                self.serve(c)
+            }
+        }
+        t.start()
+    }
+
+    private func serve(_ c: Int32) {
+        var on: Int32 = 1
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var buf = [UInt8](repeating: 0, count: 64)
+        let n = read(c, &buf, buf.count)
+        let cmd = n > 0 ? String(decoding: buf[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        var reply: String
+        switch cmd {
+        case "ping":
+            reply = alive() ? "OK" : "GONE"   // a daemon that exited has closed the connection
+        case "query":
+            if let st = status(), let d = try? JSONEncoder().encode(st) { reply = "OK " + String(decoding: d, as: UTF8.self) } else { reply = "BUSY" }
+        case "stop": requestStop(); reply = "OK"
+        default: reply = "ERROR unknown request"
+        }
+        let out = Array((reply + "\n").utf8)
+        _ = out.withUnsafeBytes { write(c, $0.baseAddress, out.count) }
+        Darwin.close(c)
+        if reply == "GONE" { close() }
+    }
+}
+
+/// Talks to the WGToggle process that holds a tunnel's management session (same user only: 0700 folder).
+enum OVPNBroker {
+    static func request(_ name: String, _ cmd: String, timeout: TimeInterval = 3) -> String? {
+        guard let c = ManagementClient(path: OVPNSession.brokerPath(name), timeout: timeout) else { return nil }
+        defer { c.close() }
+        guard c.send(cmd) else { return nil }
+        return c.readLine()
     }
 }
 
@@ -605,7 +832,6 @@ extension OpenVPN {
             return .failed("couldn't reach openvpn's management socket")
         }
         let account = Credentials.account(tunnelNamed: name)
-        Credentials.migrateLegacy(name, to: account)
         s.resetCancel()
         s.setLoggingIn(true)
         defer { s.setLoggingIn(false) }
@@ -622,7 +848,7 @@ extension OpenVPN {
                     if m.closed { return .failed("openvpn closed the management connection") }
                     continue
                 }
-                guard let r = login.handle(line, m, ask: ask) else { continue }
+                guard let r = login.handle(line, send: { m.send($0) }, ask: ask) else { continue }
                 if r == .connected { _ = m.send("state off") } else { _ = m.send("signal SIGTERM") }
                 return r
             }
@@ -646,8 +872,8 @@ struct OVPNLogin {
     }
 
     /// One management line; nil = keep going.
-    mutating func handle(_ line: String, _ m: ManagementClient, ask: OVPNAsker) -> OVPNResult? {
-        if line.hasPrefix(">HOLD:") { _ = m.send("hold release"); return nil }
+    mutating func handle(_ line: String, send: (String) -> Bool, ask: OVPNAsker) -> OVPNResult? {
+        if line.hasPrefix(">HOLD:") { _ = send("hold release"); return nil }
         if line.hasPrefix(">STATE:") {
             let f = line.dropFirst(7).split(separator: ",", omittingEmptySubsequences: false)
             if f.count > 1 && f[1] == "CONNECTED" { authFailures = 0; keyFailures = 0; return .connected }
@@ -673,15 +899,15 @@ struct OVPNLogin {
             let stored = keyFailures == 0 ? Credentials.load(keyAccount).map { OVPNAnswer(password: $0.password) } : nil
             guard let a = stored ?? asking(ask, .keyPassphrase(tunnel: name, retry: keyFailures > 0)) else { return .cancelled }
             if a.remember { Credentials.save(keyAccount, username: "", password: a.password) }
-            _ = m.send("password \"Private Key\" \(OpenVPN.quote(a.password))")
+            _ = send("password \"Private Key\" \(OpenVPN.quote(a.password))")
             return nil
         }
         guard line.contains("Need 'Auth' username/password") else { return nil }
         if let crv = pendingCRV1 {
             pendingCRV1 = nil
             guard let a = asking(ask, .dynamicChallenge(tunnel: name, text: crv.text, echo: crv.echo)) else { return .cancelled }
-            _ = m.send("username \"Auth\" \(OpenVPN.quote(crv.user))")
-            _ = m.send("password \"Auth\" \(OpenVPN.quote("CRV1::\(crv.state)::\(a.response)"))")
+            _ = send("username \"Auth\" \(OpenVPN.quote(crv.user))")
+            _ = send("password \"Auth\" \(OpenVPN.quote("CRV1::\(crv.state)::\(a.response)"))")
             return nil
         }
         let sc = OpenVPN.parseStaticChallenge(line)
@@ -700,65 +926,119 @@ struct OVPNLogin {
         let password = sc != nil
             ? "SCRV1:\(Data(a.password.utf8).base64EncodedString()):\(Data(a.response.utf8).base64EncodedString())"
             : a.password
-        _ = m.send("username \"Auth\" \(OpenVPN.quote(a.username))")
-        _ = m.send("password \"Auth\" \(OpenVPN.quote(password))")
+        _ = send("username \"Auth\" \(OpenVPN.quote(a.username))")
+        _ = send("password \"Auth\" \(OpenVPN.quote(password))")
         return nil
     }
 }
 
 // MARK: - Keychain
 
-/// Logins and key passphrases in the user's login Keychain (generic passwords). They belong to the VPN server the
-/// config points at, not to the tunnel's name: renaming keeps them, and a config that now points at another
-/// server (even under an old name) never gets the previous server's password.
+/// Logins and key passphrases in the user's login Keychain (generic passwords). They belong to the server and
+/// trust the config describes, not to the tunnel's name: renaming keeps them, and a config that points at another
+/// server, trusts another CA or uses another client certificate never gets them. Two accounts on the same server
+/// can be kept apart with a comment in the config: `# wgtoggle-login: work`.
 enum Credentials {
     static let service = "WGToggle OpenVPN"
 
-    /// Keychain account for a config: hash of where it connects (remote/port/proto) and whom it trusts by name.
-    static func account(forConfig conf: String) -> String {
+    /// Text that identifies whom a config logs in to: where it connects, how it verifies the server (CA, names,
+    /// fingerprints, remote-cert-tls), its client certificate, and an optional login label. Public material only.
+    static func identity(_ conf: String) -> String {
+        let keys: Set<String> = ["remote", "port", "proto", "verify-x509-name", "remote-cert-tls", "verify-hash", "peer-fingerprint"]
+        var parts = OpenVPN.directives(conf).filter { keys.contains($0[0]) }.map { $0.joined(separator: " ").lowercased() }
+        let blocks = OpenVPN.inlineBlocks(conf)
+        for tag in ["ca", "cert", "peer-fingerprint"] {
+            if let b = blocks[tag] { parts.append("\(tag)-block " + sha256(Data(b.filter { !$0.isWhitespace }.utf8))) }
+        }
+        for line in conf.split(whereSeparator: \.isNewline) {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            if l.lowercased().hasPrefix("# wgtoggle-login:") { parts.append("login " + l.dropFirst("# wgtoggle-login:".count).trimmingCharacters(in: .whitespaces)) }
+        }
+        return parts.sorted().joined(separator: "\n")
+    }
+
+    static func account(forConfig conf: String) -> String { "login-" + sha256(Data(identity(conf).utf8)).prefix(32) }
+
+    /// The 1.17 account (remote/port/proto/verify-x509-name only), for moving logins saved then.
+    static func v1Account(forConfig conf: String) -> String {
         let id = OpenVPN.directives(conf).filter { ["remote", "port", "proto", "verify-x509-name"].contains($0[0]) }
             .map { $0.joined(separator: " ").lowercased() }.sorted().joined(separator: "\n")
         return "server-" + sha256(Data(id.utf8)).prefix(32)
     }
 
+    /// `WGToggle ovpnidentity CONFIG` (the helper's root copy, for root-owned configs the user can't read):
+    /// prints the account and the 1.17 account; no secrets.
+    static func identityMain(_ args: [String]) -> Int32 {
+        guard let p = args.first, let c = try? String(contentsOfFile: p, encoding: .utf8) else { return 2 }
+        print("\(account(forConfig: c)) \(v1Account(forConfig: c))")
+        return 0
+    }
+
     /// Last account computed per tunnel name, for prefilling dialogs without reading configs on the main thread.
     static let known = LockedBox<[String: String]>()
 
-    static func account(tunnelNamed name: String) -> String {
-        guard let t = listTunnels().first(where: { $0.name == name && $0.isOpenVPN }), let c = configText(t) else { return "tunnel-" + name }
-        let a = account(forConfig: c)
+    /// (account, older accounts to move logins from).
+    static func accounts(tunnelNamed name: String) -> (account: String, older: [String]) {
+        guard let t = listTunnels().first(where: { $0.name == name && $0.isOpenVPN }) else { return ("tunnel-" + name, []) }
+        var pair: (String, String)?
+        if t.path.hasPrefix(OpenVPN.rootConfigDir + "/") && !FileManager.default.isReadableFile(atPath: t.path) {
+            if Helper.isInstalled && Helper.installedVersion >= 14, let out = try? Helper.run(["ovpn-identity", name]) {
+                let f = out.split(separator: " ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if f.count == 2, f.allSatisfy({ $0.range(of: "^[a-z]+-[0-9a-f]{32}$", options: .regularExpression) != nil }) { pair = (f[0], f[1]) }
+            }
+            if pair == nil, let meta = configText(t) { pair = (v1Account(forConfig: meta), v1Account(forConfig: meta)) }   // older helper
+        } else if let c = configText(t) {
+            pair = (account(forConfig: c), v1Account(forConfig: c))
+        }
+        guard let (a, v1) = pair else { return ("tunnel-" + name, []) }
         var k = known.get() ?? [:]; k[name] = a; known.set(k)
-        return a
+        return (a, [v1, name].filter { $0 != a })
     }
 
-    /// Logins saved by 1.15/1.16 were keyed by tunnel name: move them over once.
-    static func migrateLegacy(_ name: String, to account: String) {
-        for (old, new) in [(name, account), (name + "-key", account + "-key")] where load(new) == nil {
-            guard let l = load(old) else { continue }
-            save(new, username: l.username, password: l.password)
-            forget(old)
+    static func account(tunnelNamed name: String) -> String {
+        let a = accounts(tunnelNamed: name)
+        migrate(from: a.older, to: a.account)
+        return a.account
+    }
+
+    /// Moves logins saved under older accounts. The old entry is removed only after the new one was saved and
+    /// read back intact, so a Keychain failure never loses a login.
+    static func migrate(from older: [String], to account: String) {
+        for suffix in ["", "-key"] where load(account + suffix) == nil {
+            for old in older {
+                guard let l = load(old + suffix) else { continue }
+                if save(account + suffix, username: l.username, password: l.password) { forget(old + suffix) }
+                break
+            }
         }
     }
 
-    /// When a tunnel is removed: forget its logins unless another tunnel uses the same server.
+    /// When a tunnel is removed: forget its logins unless another tunnel uses the same account.
     static func forgetIfUnused(_ removed: Tunnel) {
-        guard let c = configText(removed) else { return }
-        let a = account(forConfig: c)
-        let shared = listTunnels().contains { $0.isOpenVPN && $0.path != removed.path && configText($0).map(account(forConfig:)) == a }
+        let a = accounts(tunnelNamed: removed.name).account
+        let shared = listTunnels().contains { $0.isOpenVPN && $0.path != removed.path && accounts(tunnelNamed: $0.name).account == a }
         if !shared { forget(a); forget(a + "-key") }
         forget(removed.name); forget(removed.name + "-key")
     }
 
-    static func save(_ account: String, username: String, password: String) {
+    /// Saves (updating an existing item in place) and reads it back: true only if the Keychain now holds exactly this.
+    @discardableResult
+    static func save(_ account: String, username: String, password: String) -> Bool {
         let data = Data("\(username)\n\(password)".utf8)
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                                     kSecAttrAccount as String: account]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
-        let st = SecItemAdd(add as CFDictionary, nil)
-        if st != errSecSuccess { Log.warn("keychain: couldn't save login for \(account) (\(st))") }
+        var st = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if st == errSecItemNotFound {
+            var add = query
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
+            st = SecItemAdd(add as CFDictionary, nil)
+        }
+        guard st == errSecSuccess, let back = load(account), back.username == username, back.password == password else {
+            Log.warn("keychain: couldn't save login for \(account) (\(st))")
+            return false
+        }
+        return true
     }
 
     static func load(_ account: String) -> (username: String, password: String)? {
@@ -799,20 +1079,26 @@ extension OpenVPN {
                                             ownScripts: text.map(hasOwnUpDown) ?? false))
         }
         Helper.invalidateCache()
-        switch connect(t.name, ask: ask) {
-        case .connected:
-            Log.info("\(t.name): OpenVPN connected")
-            return out
-        case .cancelled:
-            _ = stop(t, asRoot: asRoot)
-            throw NSError(domain: "WGToggle", code: -128, userInfo: [NSLocalizedDescriptionKey: "login cancelled"])
-        case .authFailed:
-            _ = stop(t, asRoot: asRoot)
-            throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(t.name): login failed (wrong username, password, code or passphrase)"])
-        case .failed(let why):
-            _ = stop(t, asRoot: asRoot)
-            throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(t.name): \(why)"])
+        let result = connect(t.name, ask: ask)
+        if result == .connected { Log.info("\(t.name): OpenVPN connected"); return out }
+        let (code, why): (Int, String)
+        switch result {
+        case .cancelled: (code, why) = (-128, "login cancelled")
+        case .authFailed: (code, why) = (1, "\(t.name): login failed (wrong username, password, code or passphrase)")
+        case .failed(let w): (code, why) = (1, "\(t.name): \(w)")
+        case .connected: (code, why) = (0, "")
         }
+        // The daemon must not outlive a failed login. If it does, say so: the tunnel then shows as up and
+        // `wgtoggle down` (or the menu) can retry.
+        var cleanup = ""
+        switch stop(t, asRoot: asRoot) {
+        case .stopped, .alreadyStopped: break
+        case .timedOut: cleanup = "; openvpn is still running after SIGKILL"
+        case .failed(let e): cleanup = "; also couldn't stop openvpn: \(e)"
+        }
+        if !cleanup.isEmpty { Log.error("\(t.name): \(why)\(cleanup)") }
+        throw NSError(domain: "WGToggle", code: cleanup.isEmpty ? code : 1,
+                      userInfo: [NSLocalizedDescriptionKey: why + cleanup + (cleanup.isEmpty ? "" : " (disconnect it to retry)")])
     }
 
     enum StopResult: Equatable { case stopped, alreadyStopped, timedOut, failed(String) }
