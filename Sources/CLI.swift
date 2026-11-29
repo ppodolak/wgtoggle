@@ -18,6 +18,7 @@ enum CLI {
           dns                   active split-DNS resolvers (/etc/resolver)
           dns repair            clean up resolvers left by crashed tunnels or a reboot
           import FILE [NAME]    add a WireGuard .conf or OpenVPN .ovpn (referenced files are inlined)
+          hop NAME [VIA|--clear]  multi-hop: connect NAME through VIA
           keys [on|off]         keep private keys in the Keychain instead of the config files
           killswitch [on|off NAME…]  block a tunnel's networks while it's down (status, apply, disable)
           check NAME [TARGET]   show or set a connectivity check (host:port or http(s) URL); --clear removes it
@@ -110,6 +111,22 @@ enum CLI {
             return 0
         case "import":
             return importConfig(rest)
+        case "hop":
+            // hop NAME [VIA | --clear]: connect NAME through VIA (multi-hop)
+            let known = Set(listTunnels().map(\.name))
+            guard let name = rest.first, known.contains(name) else { fputs("wgtoggle hop: name a tunnel\n", stderr); return 2 }
+            if rest.count == 1 { print(Hops.via[name].map { "\(name) connects through \($0)" } ?? "\(name) connects directly"); return 0 }
+            var h = Hops.via
+            if rest[1] == "--clear" { h[name] = nil }
+            else {
+                guard known.contains(rest[1]), rest[1] != name else { fputs("wgtoggle hop: no tunnel named \(rest[1])\n", stderr); return 2 }
+                var seen: Set<String> = [name], cur: String? = rest[1]
+                while let c = cur { if !seen.insert(c).inserted { fputs("wgtoggle hop: that would make a loop\n", stderr); return 2 }; cur = h[c] }
+                h[name] = rest[1]
+            }
+            Hops.via = h
+            print(h[name].map { "\(name) connects through \($0)" } ?? "\(name) connects directly")
+            return 0
         case "keys":
             // keys [status] | on | off: private keys in the Keychain (user-writable configs only)
             let mine = listTunnels().filter { !$0.path.hasPrefix("/etc/") }
@@ -342,8 +359,8 @@ enum CLI {
     /// Connects/disconnects without taking the lock (callers hold it).
     static func apply(_ names: [String], up: Bool) -> Int32 {
         let all = listTunnels()
-        let verb = up ? "up" : "down"
         var rc: Int32 = 0
+        var todo: [Tunnel] = []
         for name in names {
             guard let t = all.first(where: { $0.name == name }) else {
                 fputs("wgtoggle: no tunnel named \(name)\n", stderr); rc = 2; continue
@@ -352,35 +369,25 @@ enum CLI {
             case (.up, true), (.down, false): print("\(name) is already \(up ? "up" : "down")"); continue
             default: break   // includes .unknown: run the command rather than assume
             }
-            // Same rule as the app: hooks run as root, so they must have been approved.
+            // Same rule as the app: hooks and scripts run as root, so they must have been approved.
             if let data = FileManager.default.contents(atPath: t.path),
                !rootRunLines(String(decoding: data, as: UTF8.self)).isEmpty, !HookApproval.isApproved(data) {
                 fputs("wgtoggle: \(name) has \(t.isOpenVPN ? "up/down scripts" : "PostUp/PreUp hooks") that aren't approved. Connect it once from the app to review them.\n", stderr)
                 rc = 1; continue
             }
-            if t.isOpenVPN {
-                Log.info("cli: openvpn \(verb) \(name)")
-                do {
-                    if up { print(try OpenVPN.start(t, asRoot: sudoRoot, ask: cliAsker), terminator: ""); print("\(name) connected") }
-                    else { print(OpenVPN.stop(t, asRoot: sudoRoot), terminator: "") }
-                } catch {
-                    fputs("wgtoggle: \(error.localizedDescription)\n", stderr); rc = 1
-                }
-                Helper.invalidateCache()
-                continue
-            }
-            Log.info("cli: wg-quick \(verb) \(name)")
-            let ok: Bool
-            if Helper.isInstalled && t.path.hasPrefix(Helper.configDir + "/") {
-                do { print(try Helper.run([verb, name]), terminator: ""); ok = true }
-                catch { fputs("\(error.localizedDescription)\n", stderr); ok = false }
-            } else {
-                if up, let c = try? KeyVault.connectPath(t) { ok = sudoWgQuick(verb, c.path); c.cleanup() }
-                else { ok = sudoWgQuick(verb, t.path) }
-            }
-            Helper.invalidateCache()
-            if !ok { rc = 1; Log.error("cli: wg-quick \(verb) \(name) failed") }
+            todo.append(t)
         }
+        guard !todo.isEmpty else { return rc }
+        Log.info("cli: \(up ? "up" : "down") \(todo.map(\.name).joined(separator: ", "))")
+        if up {
+            do { print(try TunnelOps.upAll(todo, asRoot: sudoRoot, ask: cliAsker), terminator: "") }
+            catch { fputs("wgtoggle: \(error.localizedDescription)\n", stderr); rc = 1 }
+        } else {
+            let r = TunnelOps.downAll(todo, asRoot: sudoRoot)
+            print(r.out, terminator: "")
+            for e in r.errors { fputs("wgtoggle: \(e.localizedDescription)\n", stderr); rc = 1 }
+        }
+        Helper.invalidateCache()
         return rc
     }
 
@@ -388,7 +395,7 @@ enum CLI {
     static func sudoRoot(_ cmd: String) throws -> String {
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock, "/bin/bash", "-c", "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; " + cmd]
+        p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock, "/bin/bash", "-c", "export PATH=/usr/bin:/bin:/usr/sbin:/sbin:\(toolsDir() ?? "/nonexistent"); " + cmd]
         p.standardOutput = pipe
         try p.run()
         let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
@@ -428,20 +435,4 @@ enum CLI {
         }
     }
 
-    /// Runs Homebrew's wg-quick through sudo in the user's terminal (sudo asks for the password there).
-    static func sudoWgQuick(_ verb: String, _ path: String) -> Bool {
-        let tools = Helper.toolsInstalled ? Helper.dir : (findBinary("wg-quick") as NSString?)?.deletingLastPathComponent
-        guard let tools, let bash = Helper.toolsInstalled ? "\(Helper.dir)/bash" : findBinary("bash") else {
-            fputs("wgtoggle: wg-quick not found. brew install wireguard-tools\n", stderr)
-            return false
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        // wg-quick needs bash 4+ and finds wg/wireguard-go via PATH, which sudo resets.
-        p.arguments = ["/usr/bin/lockf", "-k", "-t", "120", rootLock,
-                       "/usr/bin/env", "PATH=/usr/bin:/bin:/usr/sbin:/sbin:\(tools)", bash, "\(tools)/wg-quick", verb, path]
-        do { try p.run() } catch { fputs("\(error.localizedDescription)\n", stderr); return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
-    }
 }

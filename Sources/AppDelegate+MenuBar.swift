@@ -101,6 +101,21 @@ extension AppDelegate {
             }
             if !KillSwitch.tunnels.isEmpty && !KillSwitch.isActive { ks.append(item("Turn On Again (off since restart)", #selector(reapplyKillSwitch))) }
             menu.addItem(submenu(KillSwitch.isActive ? "Kill Switch (on)" : "Kill Switch", ks))
+            if tunnels.count > 1 {
+                let hops = Hops.via
+                menu.addItem(submenu("Multi-hop", tunnels.map { t in
+                    let options = [item("Direct", #selector(setHop(_:)))] + tunnels.filter { $0.name != t.name }.map { v in
+                        item("Through \(v.name)", #selector(setHop(_:)))
+                    }
+                    for (i, o) in options.enumerated() {
+                        let via = i == 0 ? "" : tunnels.filter { $0.name != t.name }[i - 1].name
+                        o.representedObject = "\(t.name)|\(via)"
+                        o.state = (hops[t.name] ?? "") == via ? .on : .off
+                    }
+                    let mi = submenu(hops[t.name].map { "\(t.name) → through \($0)" } ?? t.name, options)
+                    return mi
+                }))
+            }
             menu.addItem(submenu("Connectivity Check", tunnels.map { t in
                 let target = ConnectivityCheck.targets[t.name]
                 let mi = item(target.map { "\(t.name): \($0)…" } ?? "\(t.name)…", #selector(editConnectivityCheck(_:)))

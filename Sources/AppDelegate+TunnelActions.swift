@@ -23,38 +23,14 @@ extension AppDelegate {
         if up { allowed.forEach { userDisconnected.remove($0.name) } } else { allowed.forEach { userDisconnected.insert($0.name) } }
         allowed.forEach { sharedConfigSuspects.remove($0.name); stuckEpisodes[$0.name] = nil }   // user took over
         Log.info("wg-quick \(verb): \(allowed.map(\.name).joined(separator: ", "))")
-        // "up" stops at the first failure; "down" keeps going so one bad tunnel doesn't strand others.
-        // Passwordless for root-owned /etc/wireguard configs when the helper is installed.
-        let ovpn = allowed.filter(\.isOpenVPN)
-        let wg = allowed.filter { !$0.isOpenVPN }
-        let viaHelper = Helper.isInstalled ? wg.filter { $0.path.hasPrefix(Helper.configDir + "/") } : []
-        let viaAdmin = wg.filter { t in !viaHelper.contains { $0.path == t.path } }
-        let adminTunnels = viaAdmin
         let names = allowed.map(\.name).joined(separator: ", ")
         let ask = ovpnAsker()
-        runTask(what: ovpn.isEmpty ? "wg-quick \(verb)" : "\(verb) \(names)", status: "\(up ? "Connecting" : "Disconnecting") \(names)…", needsPrompt: !viaAdmin.isEmpty) {
-            var out = ""
-            for t in viaHelper {
-                do { out += try Helper.run([verb, t.name]) } catch {
-                    if up { throw error }
-                    out += "\(t.name): \(error.localizedDescription)\n"
-                }
-            }
-            if !adminTunnels.isEmpty {
-                // Keys kept in the Keychain: connect from a temporary full copy, removed right after.
-                var cleanups: [() -> Void] = []
-                defer { cleanups.forEach { $0() } }
-                let paths = try adminTunnels.map { t -> String in
-                    guard up else { return t.path }
-                    let c = try KeyVault.connectPath(t); cleanups.append(c.cleanup); return c.path
-                }
-                out += try runAsAdmin(paths.map { wgQuick(verb, $0) }.joined(separator: up ? " && " : "; "))
-            }
-            for t in ovpn {
-                if up { out += try OpenVPN.start(t, asRoot: { try runAsAdmin($0) }, ask: ask) }
-                else { out += OpenVPN.stop(t, asRoot: { try runAsAdmin($0) }) }
-            }
-            return out
+        // Shared with the CLI: helper or admin, Keychain keys, OpenVPN, multi-hop ordering.
+        runTask(what: "\(verb) \(names)", status: "\(up ? "Connecting" : "Disconnecting") \(names)…") {
+            if up { return try TunnelOps.upAll(allowed, asRoot: { try runAsAdmin($0) }, ask: ask) }
+            let r = TunnelOps.downAll(allowed, asRoot: { try runAsAdmin($0) })
+            if let e = r.errors.first { throw e }
+            return r.out
         }
     }
 
@@ -242,23 +218,10 @@ extension AppDelegate {
     }
 
     func restart(_ t: Tunnel) {
-        if t.isOpenVPN {
-            let ask = ovpnAsker()
-            runTask(what: "restart \(t.name)", status: "Restarting \(t.name)…") {
-                OpenVPN.stop(t, asRoot: { try runAsAdmin($0) })
-                return try OpenVPN.start(t, asRoot: { try runAsAdmin($0) }, ask: ask)
-            }
-            return
-        }
-        let viaHelper = Helper.isInstalled && t.path.hasPrefix(Helper.configDir + "/")
-        runTask(what: "restart \(t.name)", status: "Restarting \(t.name)…", needsPrompt: !viaHelper) {
-            if viaHelper {
-                _ = try? Helper.run(["down", t.name])
-                return try Helper.run(["up", t.name])
-            }
-            let c = try KeyVault.connectPath(t)
-            defer { c.cleanup() }
-            return try runAsAdmin(wgQuick("down", t.path) + "; " + wgQuick("up", c.path))
+        let ask = ovpnAsker()
+        runTask(what: "restart \(t.name)", status: "Restarting \(t.name)…") {
+            _ = TunnelOps.downAll([t], asRoot: { try runAsAdmin($0) })
+            return try TunnelOps.upAll([t], asRoot: { try runAsAdmin($0) }, ask: ask)
         }
     }
 
@@ -371,5 +334,25 @@ extension AppDelegate {
 
     @objc func reapplyKillSwitch() {
         runTask(what: "kill switch", status: "Updating kill switch…") { try KillSwitch.apply(asRoot: { try runAsAdmin($0) }) }
+    }
+}
+
+extension AppDelegate {
+    /// representedObject "tunnel|via" (empty via = direct). Refuses loops.
+    @objc func setHop(_ sender: NSMenuItem) {
+        guard let pair = (sender.representedObject as? String)?.split(separator: "|", omittingEmptySubsequences: false).map(String.init),
+              pair.count == 2 else { return }
+        var h = Hops.via
+        h[pair[0]] = pair[1].isEmpty ? nil : pair[1]
+        var seen: Set<String> = [pair[0]], cur = h[pair[0]]
+        while let c = cur {
+            guard seen.insert(c).inserted else { alert("That would make a loop", "\(pair[0]) can't connect through a tunnel that connects through it."); return }
+            cur = h[c]
+        }
+        Hops.via = h
+        Log.info("multi-hop: \(pair[0]) \(pair[1].isEmpty ? "connects directly" : "connects through \(pair[1])")")
+        if listTunnels().first(where: { $0.name == pair[0] })?.isUp == true {
+            Notify.post(title: "Multi-hop for \(pair[0]) changed", body: "Reconnect \(pair[0]) to use it.")
+        }
     }
 }

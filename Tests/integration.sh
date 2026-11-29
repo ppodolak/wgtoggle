@@ -32,6 +32,30 @@ grep -q "10.99.1" <<< "$(netstat -rn -f inet)" || fail "route not installed"
 "$W" down ci
 [[ "$(state ci)" == down ]] || fail "expected down after wgtoggle down"
 
+echo "== multi-hop: hopb reaches its server through ci"
+cat > "$CONF_DIR/hopb.conf" <<CONF
+[Interface]
+PrivateKey = $(wg genkey)
+Address = 10.97.0.2/32
+
+[Peer]
+PublicKey = $(wg genkey | wg pubkey)
+Endpoint = 192.0.2.10:51820
+AllowedIPs = 10.97.1.0/24
+CONF
+chmod 600 "$CONF_DIR/hopb.conf"
+"$W" up ci
+CI_IF=$(route -n get 10.99.1.1 | awk '/interface:/ {print $2}')
+"$W" hop hopb ci
+"$W" up hopb
+[[ "$(state hopb)" == up ]] || fail "hopb not up"
+[[ "$(route -n get 192.0.2.10 | awk '/interface:/ {print $2}')" == "$CI_IF" ]] || fail "hopb's server isn't routed through ci ($CI_IF)"
+"$W" down ci
+[[ "$(state hopb)" == down && "$(state ci)" == down ]] || fail "taking ci down should take hopb down first"
+[[ "$(route -n get 192.0.2.10 2>/dev/null | awk '/interface:/ {print $2}')" != "$CI_IF" ]] || fail "hop route left behind"
+"$W" hop hopb --clear
+rm -f "$CONF_DIR/hopb.conf"
+
 echo "== private keys in the Keychain"
 "$W" keys on
 grep -qi "^PrivateKey" "$CONF_DIR/ci.conf" && fail "key still in the config file"

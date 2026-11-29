@@ -300,6 +300,21 @@ do {
     KeyVault.delete(name)
 }
 
+print("multi-hop")
+check(Hops.endpointHosts("[Interface]\nPrivateKey = A\n[Peer]\nEndpoint = vpn.example.com:51820\n[Peer]\nEndpoint = [2001:db8::1]:51820\n[Peer]\nEndpoint = 203.0.113.5:443\n")
+      == ["vpn.example.com", "2001:db8::1", "203.0.113.5"], "WireGuard endpoints (name, IPv6, IPv4)")
+check(Hops.endpointHosts("client\nremote vpn.corp 1194\nremote 198.51.100.7 443 tcp\n") == ["vpn.corp", "198.51.100.7"], "OpenVPN remotes")
+check(Hops.routeCommand(["203.0.113.5", "2001:db8::1"], iface: "utun7").contains("-inet6 -host '2001:db8::1' -interface 'utun7'")
+      && Hops.routeCommand(["203.0.113.5"], iface: "utun7").contains("add -host '203.0.113.5' -interface 'utun7'"), "host routes through the hop interface")
+check(Hops.isIP("203.0.113.5") && Hops.isIP("2001:db8::1") && !Hops.isIP("1.2.3.4; rm") && !Hops.isIP("vpn.corp"), "only literal addresses are routed")
+do {
+    let d = NSTemporaryDirectory() + "hop-\(UUID().uuidString.prefix(6))"
+    try! FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+    try! "[Interface]\nPrivateKey = A\n[Peer]\nEndpoint = 127.0.0.1:51820\n[Peer]\nEndpoint = 192.0.2.10:51820\n".write(toFile: d + "/b.conf", atomically: true, encoding: .utf8)
+    check(Hops.endpointIPs(Tunnel(name: "b", path: d + "/b.conf")) == ["192.0.2.10"], "loopback servers are never re-routed")
+    try? FileManager.default.removeItem(atPath: d)
+}
+
 print("restart backoff")
 let now = Date()
 check(restartDelay(previous: [], now: now) == 10, "first restart after 10s")

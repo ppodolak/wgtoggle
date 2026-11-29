@@ -38,7 +38,7 @@ enum Helper {
     export PATH="$H:/usr/bin:/bin:/usr/sbin:/sbin"
     DIR=/etc/wireguard
     cmd="${1:-}"; name="${2:-}"
-    [[ $# -le 2 || "$cmd" == killswitch ]] || { echo "too many arguments" >&2; exit 2; }
+    [[ $# -le 2 || "$cmd" == killswitch || ( "$cmd" == hop-route && $# -le 3 ) ]] || { echo "too many arguments" >&2; exit 2; }
     check_conf() {
       [[ "$name" =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]] || { echo "invalid tunnel name" >&2; exit 2; }
       conf="$DIR/$name.conf"
@@ -54,7 +54,7 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 9 ;;
+      version) echo 10 ;;
       dns-repair)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c \#(shellQuote(SplitDNS.repairScript())) ;;
       up|down)
@@ -78,6 +78,14 @@ enum Helper {
         dns="$H/ovpn-dns.sh"
         if grep -qiE '^[[:space:]]*(up|down)[[:space:]]' "$conf"; then dns=""; fi
         exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/bash" "$H/ovpn-launch" "$name" "$u" "$conf" "$H/openvpn" "$dns" ;;
+      hop-route)
+        # Multi-hop: host route for a VPN server through another tunnel's interface (no IFACE = remove).
+        ip="${2:-}"; ifc="${3:-}"
+        [[ "$ip" =~ ^[0-9a-fA-F.:]+$ ]] || { echo "invalid address" >&2; exit 2; }
+        [[ -z "$ifc" || "$ifc" =~ ^utun[0-9]+$ ]] || { echo "invalid interface" >&2; exit 2; }
+        fam=""; [[ "$ip" == *:* ]] && fam="-inet6"
+        /sbin/route -n delete $fam -host "$ip" > /dev/null 2>&1 || true
+        if [[ -n "$ifc" ]]; then /sbin/route -n add $fam -host "$ip" -interface "$ifc"; fi ;;
       killswitch)
         # Per-tunnel kill switch: every argument must be a network (validated again by the script).
         shift
@@ -298,7 +306,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 9
+    static let currentVersion = 10
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false
