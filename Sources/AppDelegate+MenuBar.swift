@@ -120,6 +120,7 @@ extension AppDelegate {
             }
             let st = KillSwitch.lastState.get() ?? .unknown
             if KillSwitch.isActive && st != .enforced && st != .unknown { ks.insert(disabled("⚠︎ \(st.summary)"), at: 1) }
+            if let pe = KillSwitch.lastPolicyError.get() { ks.insert(disabled("⚠︎ rules not updated: \(pe)"), at: 1) }
             menu.addItem(submenu(!KillSwitch.isActive ? "Kill Switch"
                                  : (st == .enforced || st == .unknown ? "Kill Switch (on)" : "Kill Switch (⚠︎ not enforced)"), ks))
             if tunnels.count > 1 {

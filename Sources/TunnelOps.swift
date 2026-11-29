@@ -44,6 +44,10 @@ enum TunnelOps {
         }
         for t in tunnels { try visit(t) }
 
+        // servers known by name may have moved since the rules were loaded: refresh them first (no prompt needed)
+        if KillSwitch.isActive && !KillSwitch.tunnels.isEmpty && Helper.isInstalled && Helper.installedVersion >= 17 {
+            _ = try? KillSwitch.apply(asRoot: asRoot)
+        }
         var out = ""
         defer { KillSwitch.follow(order, asRoot: asRoot) }   // protected tunnels that came up: let them through
         for t in order {

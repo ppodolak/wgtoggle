@@ -55,7 +55,7 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 16 ;;
+      version) echo 17 ;;
       dns-reset)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/wgtoggle-root" wgcore dns-repair --reset ;;
       dns-repair)
@@ -143,7 +143,9 @@ enum Helper {
     }
 
     /// `sudoers: false` installs only the root-owned tool copies (password prompts stay).
-    static func installer(user: String, moveFrom: [String], sudoers withRule: Bool = true) -> String {
+    /// `allowUnverified`: the user approved using the local Homebrew copies because verified ones couldn't be
+    /// downloaded (offline). Never used for a checksum mismatch, bad metadata or an unsupported Mac.
+    static func installer(user: String, moveFrom: [String], sudoers withRule: Bool = true, allowUnverified: Bool = false) -> String {
         let moves = moveFrom.map { src -> String in
             let name = ((src as NSString).lastPathComponent as NSString).deletingPathExtension
             let dest = src.hasSuffix(".ovpn") || OpenVPN.configDirs.contains((src as NSString).deletingLastPathComponent)
@@ -217,10 +219,15 @@ enum Helper {
         # wireguard-go (and openvpn with its libraries) from Homebrew's official bottles, SHA-256 checked against
         # Homebrew's API, not from the local Homebrew folder. Offline: local copies, recorded as unverified.
         OVPN=""; for p in "$BREW/sbin/openvpn" "$BREW/bin/openvpn"; do [[ -x "$p" ]] && OVPN=--openvpn; done
-        if "$NEW/wgtoggle-root" bottles "$NEW" $OVPN > /dev/null; then
+        brc=0; "$NEW/wgtoggle-root" bottles "$NEW" $OVPN > /dev/null || brc=$?
+        if [[ $brc == 0 ]]; then
           echo "tools: verified Homebrew bottles"
+        elif [[ $brc != 3 ]]; then
+          echo "ABORTED: the tools couldn't be verified (see above); nothing was installed" >&2; exit 1
+        elif [[ \#(allowUnverified ? "1" : "0") != 1 ]]; then
+          echo "WGTOGGLE-NEEDS-OFFLINE-APPROVAL: verified tools couldn't be downloaded (offline?); nothing was installed" >&2; exit 1
         else
-          echo "WARNING: couldn't fetch verified Homebrew bottles (offline?); copying from the local Homebrew install" >&2
+          echo "WARNING: approved by the user: copying unverified tools from the local Homebrew install" >&2
           rm -rf "$NEW/lib"; mkdir -p "$NEW/lib"
           for b in wireguard-go; do
             src=$(/usr/bin/readlink -f "$BREW/bin/$b") || { echo "missing $b" >&2; exit 1; }
@@ -299,12 +306,12 @@ enum Helper {
 
     /// One admin prompt. The script is staged in a root-only path and hash-checked before it runs,
     /// so a user process can't swap it between writing and execution.
-    static func install(movingConfigs: [Tunnel], sudoers withRule: Bool = true) throws -> String {
+    static func install(movingConfigs: [Tunnel], sudoers withRule: Bool = true, allowUnverified: Bool = false) throws -> String {
         let user = NSUserName()
         guard user.range(of: "^[a-zA-Z0-9._-]+$", options: .regularExpression) != nil else {
             throw NSError(domain: "WGToggle", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unsupported user name"])
         }
-        let text = installer(user: user, moveFrom: withRule ? movingConfigs.map(\.path) : [], sudoers: withRule)
+        let text = installer(user: user, moveFrom: withRule ? movingConfigs.map(\.path) : [], sudoers: withRule, allowUnverified: allowUnverified)
         // Fingerprint the sources now: a source changed while the install ran must not be deleted afterwards.
         let before = Dictionary(movingConfigs.compactMap { t in FileManager.default.contents(atPath: t.path).map { (t.path, sha256($0)) } },
                                 uniquingKeysWith: { a, _ in a })
@@ -338,7 +345,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 16
+    static let currentVersion = 17
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false
@@ -409,6 +416,9 @@ enum Helper {
     /// Call after connecting/disconnecting so the next check reads fresh state.
     static func invalidateCache() { lock.lock(); cache = nil; versionCache = nil; generation += 1; lock.unlock() }
 
+
+    /// The install failed only because verified tools couldn't be downloaded: the user may approve local copies.
+    static func needsOfflineApproval(_ e: Error) -> Bool { "\(e.localizedDescription)".contains("WGTOGGLE-NEEDS-OFFLINE-APPROVAL") }
 
     static func uninstall() throws {
         try runAsAdmin("rm -f \(sudoers) \(KillSwitch.bootPlist) \(KillSwitch.bootFile) && rm -rf \(shellQuote(dir))")

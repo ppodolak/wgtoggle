@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Security
+- Tool verification fails closed: a checksum mismatch, malformed package information or a Mac without a verified build aborts the helper install; only when Homebrew can't be reached does the app offer the local copies, and only after you approve them.
+- Full-tunnel kill switch: loading it also cuts existing connections outside the tunnel (pf states created by other rules); failing to cut them is reported as an error.
+- The kill switch check always refreshes what pf really enforces, even when the wanted policy can't be worked out; that error is shown on its own line in the menu.
+- Boot-time kill switch: runs under the system-wide root lock; servers known by name are resolved again when the network comes up (DNS settings change), so a server whose address changed isn't locked out; once WGToggle has loaded its own policy after startup, startup runs leave it alone. The app also refreshes the policy at launch and before connecting.
+- Global DNS: if macOS can't list the network services, nothing is changed and no backup is touched; every enabled service must be backed up and get the tunnel's DNS, or the connect fails.
+
+### Changed
+- Passwordless helper v17.
+
+### Tests
+- Strict full-tunnel kill switch on real pf with a live connection (everything but one address excepted, so the runner keeps working); boot-time refresh of servers known by name; an OpenVPN plus two WireGuard tunnels mixed run with CPU and memory checks on every push (2 min) and in the weekly soak (10 min, up to 24 h on a self-hosted Mac).
+
 ## 1.20.0 - 2026-11-29
 
 ### Security

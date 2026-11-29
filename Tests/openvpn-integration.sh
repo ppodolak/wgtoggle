@@ -142,6 +142,34 @@ up_down ovpn-pass WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=secret
 up_down ovpn-otp WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=secret WGTOGGLE_OVPN_OTP=123456
 up_down ovpn-crv WGTOGGLE_OVPN_USERNAME=bob WGTOGGLE_OVPN_PASSWORD=secret WGTOGGLE_OVPN_CHALLENGE=4321
 
+if [ -n "${MIXED_MINUTES:-}" ]; then
+  echo "== mixed protocols: OpenVPN and two WireGuard tunnels up together for $MIXED_MINUTES min, with CPU and memory"
+  WGD="$(brew --prefix)/etc/wireguard"; mkdir -p "$WGD"
+  KA=$("$W" genkey); KB=$("$W" genkey); PA=$(echo "$KA" | "$W" pubkey); PB=$(echo "$KB" | "$W" pubkey)
+  printf '[Interface]\nPrivateKey = %s\nListenPort = 51921\nAddress = 10.85.0.1/32\n\n[Peer]\nPublicKey = %s\nEndpoint = 127.0.0.1:51922\nAllowedIPs = 10.85.1.0/24\nPersistentKeepalive = 1\n' "$KA" "$PB" > "$WGD/mixa.conf"
+  printf '[Interface]\nPrivateKey = %s\nListenPort = 51922\nAddress = 10.85.2.1/32\n\n[Peer]\nPublicKey = %s\nEndpoint = 127.0.0.1:51921\nAllowedIPs = 10.85.3.0/24\nPersistentKeepalive = 1\n' "$KB" "$PA" > "$WGD/mixb.conf"
+  chmod 600 "$WGD"/mix?.conf
+  "$W" up ovpn-cert; "$W" up mixa mixb
+  pids() { echo "$(sudo cat /var/run/wgtoggle-ovpn/ovpn-cert.pid) $(pgrep -x wireguard-go | tr '\n' ' ')"; }
+  rss() { ps -o rss= -p "$(pids | tr ' ' ',' | sed 's/,$//')" | awk '{s+=$1} END {print s}'; }
+  cpu() { ps -o time= -p "$(pids | tr ' ' ',' | sed 's/,$//')" | awk -F'[:.]' '{s+=$1*60+$2} END {print s}'; }
+  rx() { "$W" status --json | python3 -c "import json,sys; print(sum(t.get('rxBytes',0) for t in json.load(sys.stdin)['tunnels'] if t['name']=='$1'))"; }
+  RSS0=$(rss); CPU0=$(cpu); RSSMAX=$RSS0; OV0=$(rx ovpn-cert); START=$(date +%s); END=$(( START + MIXED_MINUTES * 60 ))
+  while [ "$(date +%s)" -lt "$END" ]; do
+    sleep 30
+    for n in ovpn-cert mixa mixb; do [[ "$(state $n)" == up ]] || fail "$n dropped during the mixed run"; done
+    st=$(sudo "$APP/Contents/MacOS/WGToggle" wgcore status)
+    awk -v now="$(date +%s)" '$1 ~ /^mix/ && now-$3 > 180 {bad=1} END {exit bad}' <<< "$st" || fail "a WireGuard handshake is older than 3 minutes: $st"
+    r=$(rss); [ "$r" -gt "$RSSMAX" ] && RSSMAX=$r
+  done
+  OV1=$(rx ovpn-cert); RSS1=$(rss); CPU1=$(cpu); SECS=$(( $(date +%s) - START ))
+  [ "$OV1" -gt "$OV0" ] || fail "no OpenVPN traffic during the mixed run"
+  echo "mixed run: ${SECS}s, OpenVPN received $((OV1 - OV0)) bytes; tunnel processes: memory ${RSS0} KB -> ${RSS1} KB (max ${RSSMAX} KB), CPU $((CPU1 - CPU0)) s"
+  [ "$RSS1" -le $(( RSS0 * 2 + 20480 )) ] || fail "tunnel processes' memory grew from ${RSS0} KB to ${RSS1} KB"
+  "$W" down mixa mixb ovpn-cert
+  rm -f "$WGD"/mix?.conf
+fi
+
 echo "== wrong password"
 if WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=nope "$W" up ovpn-pass; then fail "wrong password accepted"; fi
 sleep 1

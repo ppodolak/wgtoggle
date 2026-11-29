@@ -257,6 +257,54 @@ echo "IPv6 block rule packets: ${before:-0} -> ${after:-0}"
 [ "${after:-0}" -gt "${before:-0}" ] || fail "IPv6 packets to the protected network weren't blocked by pf"
 sudo route -q -n delete -inet6 fd99:77::/64 > /dev/null 2>&1 || true
 "$W" down v6t; rm -f "$CONF_DIR/v6t.conf"
+echo "== full-tunnel kill switch (strict): an existing connection outside the tunnel is cut"
+# Every IPv4 network except 1.1.1.1 (and all of IPv6) is an exception, so the runner keeps working while
+# strict full-tunnel protection really loads; 1.1.1.1 stands for "the internet".
+"$W" killswitch disable > /dev/null
+cat > "$CONF_DIR/fullt.conf" <<CONF
+[Interface]
+PrivateKey = $("$W" genkey)
+Address = 10.86.0.2/32
+
+[Peer]
+PublicKey = $("$W" genkey | "$W" pubkey)
+Endpoint = 127.0.0.1:51850
+AllowedIPs = 0.0.0.0/0, ::/0
+CONF
+chmod 600 "$CONF_DIR/fullt.conf"
+EXC=$(python3 -c "import ipaddress; print(' '.join(str(n) for n in ipaddress.ip_network('0.0.0.0/0').address_exclude(ipaddress.ip_network('1.1.1.1/32'))))")
+"$W" killswitch allow $EXC ::/1 8000::/1 > /dev/null
+"$W" killswitch mode strict > /dev/null
+TOKEN_TEST=$(sudo pfctl -E 2>&1 | sed -n 's/.*Token : //p')
+echo "pass out quick proto tcp from any to 1.1.1.1 port 80 keep state" | sudo pfctl -q -a com.apple/zz-wgtoggle-test -f -
+rm -f /tmp/ks-ready /tmp/ks-go /tmp/ks-result
+python3 - <<'PY' &
+import os, socket, time
+s = socket.create_connection(("1.1.1.1", 80), timeout=8)
+open("/tmp/ks-ready", "w").close()
+while not os.path.exists("/tmp/ks-go"): time.sleep(0.2)
+try:
+    s.settimeout(6); s.sendall(b"GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")
+    r = "got" if s.recv(100) else "closed"
+except Exception as e:
+    r = "blocked " + type(e).__name__
+open("/tmp/ks-result", "w").write(r)
+PY
+for i in $(seq 1 40); do [ -e /tmp/ks-ready ] && break; sleep 0.25; done
+sudo pfctl -s states 2>/dev/null | grep -q "1.1.1.1:80" || fail "test setup: no pf state for the test connection"
+"$W" killswitch on fullt > /dev/null || fail "full-tunnel kill switch didn't load"
+! sudo pfctl -s states 2>/dev/null | grep -q "1.1.1.1:80" || fail "pf state survived full-tunnel protection"
+touch /tmp/ks-go; wait
+[[ "$(cat /tmp/ks-result)" != got ]] || fail "a connection opened before full-tunnel protection still got through"
+echo "existing connection (full tunnel): $(cat /tmp/ks-result)"
+grep -q "block return out quick all" <<< "$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)" || fail "full-tunnel block rule missing"
+reachable https://example.com || fail "exceptions not honoured"
+"$W" killswitch disable > /dev/null
+"$W" killswitch disallow $EXC ::/1 8000::/1 > /dev/null
+"$W" killswitch mode standard > /dev/null
+sudo pfctl -q -a com.apple/zz-wgtoggle-test -F all; sudo pfctl -q -X "$TOKEN_TEST" 2>/dev/null || true
+rm -f "$CONF_DIR/fullt.conf"
+
 "$W" killswitch disable
 curl -sm8 -o /dev/null https://1.1.1.1 || fail "still blocked after turning the kill switch off"
 grep -q "not active" <<< "$("$W" killswitch status)" || fail "kill switch still reported active"
@@ -288,9 +336,18 @@ echo "== kill switch enforced from startup (simulated: the LaunchDaemon's comman
 plutil -lint /Library/LaunchDaemons/com.wgtoggle.killswitch.plist > /dev/null || fail "boot plist invalid"
 sudo grep -qx "net:10.99.1.0/24" /var/db/wgtoggle-killswitch.boot || fail "boot policy missing ci's network: $(sudo cat /var/db/wgtoggle-killswitch.boot)"
 ! sudo grep -q "@utun" /var/db/wgtoggle-killswitch.boot || fail "boot policy names interfaces (at startup every tunnel is down)"
+# a server known only by name: the startup run resolves it again (its address may have changed)
+echo "host:udp:51860:localhost" | sudo tee -a /var/db/wgtoggle-killswitch.boot > /dev/null
+# once WGToggle loaded its own policy after startup, a startup run (e.g. on a DNS change) leaves it alone
+sudo /usr/bin/lockf -k -t 30 /var/run/wgtoggle-root.lock /bin/bash /Library/PrivilegedHelperTools/wgtoggle/killswitch.sh --boot | grep -q "leaving it" || fail "boot run overrode the app's policy"
+# simulate a fresh start: no runtime state, empty anchor
+sudo rm -f /var/run/wgtoggle-killswitch /var/run/wgtoggle-killswitch.source /var/run/wgtoggle-killswitch.sum
 sudo pfctl -q -a com.apple/wgtoggle -F all
-sudo /bin/bash /Library/PrivilegedHelperTools/wgtoggle/killswitch.sh --boot > /dev/null
-grep -q "block return out quick inet from any to 10.99.1.0/24" <<< "$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)" || fail "boot run didn't load the rules"
+sudo /usr/bin/lockf -k -t 30 /var/run/wgtoggle-root.lock /bin/bash /Library/PrivilegedHelperTools/wgtoggle/killswitch.sh --boot > /dev/null
+rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
+grep -q "block return out quick inet from any to 10.99.1.0/24" <<< "$rules" || fail "boot run didn't load the rules"
+grep -q "to 127.0.0.1 port = 51860" <<< "$rules" || fail "boot run didn't resolve the server known by name: $rules"
+grep -q "/usr/bin/lockf" /Library/LaunchDaemons/com.wgtoggle.killswitch.plist || fail "boot run doesn't take the root lock"
 "$W" killswitch boot off
 [ ! -f /Library/LaunchDaemons/com.wgtoggle.killswitch.plist ] || fail "boot LaunchDaemon left behind"
 "$W" killswitch disable > /dev/null

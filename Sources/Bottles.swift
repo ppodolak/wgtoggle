@@ -10,6 +10,33 @@ import Foundation
 // way. The result is recorded in PROVENANCE next to the copies (`wgtoggle version` shows it).
 
 enum Bottles {
+    /// Why verified copies couldn't be made. Only `.offline` may ever fall back (and only with approval);
+    /// anything that looks wrong aborts the install.
+    enum Failure: Error, LocalizedError {
+        case offline(String), mismatch(String), badMetadata(String), unsupported(String)
+        var errorDescription: String? {
+            switch self {
+            case .offline(let s): return "can't reach Homebrew to fetch verified tools: \(s)"
+            case .mismatch(let s): return "VERIFICATION FAILED: \(s)"
+            case .badMetadata(let s): return "Homebrew's package information looks wrong: \(s)"
+            case .unsupported(let s): return "no verified build for this Mac: \(s)"
+            }
+        }
+        /// installer exit codes: 3 offline (fallback possible with approval), 4 mismatch/bad metadata, 5 unsupported
+        var exitCode: Int32 {
+            switch self { case .offline: return 3; case .mismatch, .badMetadata: return 4; case .unsupported: return 5 }
+        }
+    }
+
+    static func classify(_ e: Error) -> Failure {
+        if let f = e as? Failure { return f }
+        if let u = e as? URLError, [.notConnectedToInternet, .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+                                     .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed, .secureConnectionFailed].contains(u.code) {
+            return .offline(u.localizedDescription)
+        }
+        return .badMetadata(e.localizedDescription)
+    }
+
     struct Fetched { let formula: String, version: String, sha256: String, tag: String, root: URL }
 
     /// Bottle tags for this Mac, best first (Homebrew falls back to bottles built for older macOS too).
@@ -29,26 +56,33 @@ enum Bottles {
         let box = LockedBox<Result<Data, Error>>(), done = DispatchSemaphore(value: 0)
         URLSession.shared.dataTask(with: req) { data, resp, err in
             if let err { box.set(.failure(err)) }
-            else if let h = resp as? HTTPURLResponse, h.statusCode != 200 { box.set(.failure(wgErr("\(url.host ?? "") answered HTTP \(h.statusCode)"))) }
+            else if let h = resp as? HTTPURLResponse, h.statusCode != 200 {
+                box.set(.failure(h.statusCode >= 500 || h.statusCode == 429 ? Failure.offline("\(url.host ?? "") answered HTTP \(h.statusCode)")
+                                                                       : Failure.badMetadata("\(url.host ?? "") answered HTTP \(h.statusCode)")))
+            }
             else { box.set(.success(data ?? Data())) }
             done.signal()
         }.resume()
-        guard done.wait(timeout: .now() + 120) == .success, let r = box.get() else { throw wgErr("download timed out: \(url)") }
+        guard done.wait(timeout: .now() + 120) == .success, let r = box.get() else { throw Failure.offline("download timed out: \(url)") }
         return try r.get()
     }
 
     /// The bottle for `formula`, verified against the SHA-256 Homebrew's API publishes, unpacked under `work`.
     static func fetch(_ formula: String, into work: URL) throws -> Fetched {
         guard formula.range(of: "^[a-z0-9@._+-]+$", options: .regularExpression) != nil,
-              let api = URL(string: "https://formulae.brew.sh/api/formula/\(formula).json") else { throw wgErr("bad formula name \(formula)") }
-        guard let info = try JSONSerialization.jsonObject(with: get(api)) as? [String: Any],
-              let files = ((info["bottle"] as? [String: Any])?["stable"] as? [String: Any])?["files"] as? [String: [String: Any]],
-              let tag = osTags().first(where: { files[$0] != nil }), let file = files[tag],
-              let urlString = file["url"] as? String, let url = URL(string: urlString), url.scheme == "https",
-              let sha = file["sha256"] as? String, sha.count == 64 else { throw wgErr("no bottle of \(formula) for this Mac") }
+              let api = URL(string: "https://formulae.brew.sh/api/formula/\(formula).json") else { throw Failure.badMetadata("bad formula name \(formula)") }
+        guard let info = try? JSONSerialization.jsonObject(with: try get(api)) as? [String: Any],
+              let files = ((info["bottle"] as? [String: Any])?["stable"] as? [String: Any])?["files"] as? [String: [String: Any]]
+        else { throw Failure.badMetadata("no bottle list for \(formula)") }
+        guard let tag = osTags().first(where: { files[$0] != nil }), let file = files[tag] else {
+            throw Failure.unsupported("\(formula) has no bottle for \(osTags().first ?? "this macOS")")
+        }
+        guard let urlString = file["url"] as? String, let url = URL(string: urlString), url.scheme == "https", url.host == "ghcr.io",
+              let sha = file["sha256"] as? String, sha.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil
+        else { throw Failure.badMetadata("\(formula) bottle entry is malformed") }
         let data = try get(url, headers: ["Authorization": "Bearer QQ=="])   // anonymous access to Homebrew's registry
         let got = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard got == sha else { throw wgErr("\(formula) bottle doesn't match its published SHA-256 (got \(got))") }
+        guard got == sha else { throw Failure.mismatch("\(formula) bottle doesn't match its published SHA-256 (expected \(sha), got \(got))") }
         let dir = work.appendingPathComponent("b-\(formula)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tar = dir.appendingPathComponent("bottle.tar.gz")
@@ -127,8 +161,9 @@ enum Bottles {
             print(rec, terminator: "")
             return 0
         } catch {
-            fputs("\(error.localizedDescription)\n", stderr)
-            return 1
+            let f = classify(error)
+            fputs("\(f.localizedDescription)\n", stderr)
+            return f.exitCode
         }
     }
 }

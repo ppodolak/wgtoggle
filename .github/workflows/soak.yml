@@ -8,12 +8,19 @@ on:
       minutes:
         description: "Minutes of WireGuard rounds before the OpenVPN suite"
         default: "20"
+      mixed_minutes:
+        description: "Minutes OpenVPN and WireGuard stay up together (e.g. 1440 for 24 h on a self-hosted Mac)"
+        default: "10"
+      self_hosted:
+        description: "Run on a self-hosted macOS runner (needed for runs longer than ~5 h, real reboots, sleep/wake)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   soak:
-    runs-on: macos-15
-    timeout-minutes: 120
+    runs-on: ${{ github.event.inputs.self_hosted == 'true' && fromJSON('["self-hosted","macOS"]') || 'macos-15' }}
+    timeout-minutes: ${{ github.event.inputs.self_hosted == 'true' && 2000 || 300 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Tools
@@ -23,4 +30,5 @@ jobs:
       - name: Soak
         env:
           SOAK_MINUTES: ${{ github.event.inputs.minutes || '20' }}
+          MIXED_MINUTES: ${{ github.event.inputs.mixed_minutes || '10' }}
         run: Tests/soak.sh

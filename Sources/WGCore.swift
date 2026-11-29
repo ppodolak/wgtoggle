@@ -741,14 +741,22 @@ enum GlobalDNS {
               rename(tmp, path) == 0 else { throw wgErr("can't write \(path)") }
     }
 
-    /// Network services as (stable ID, current name), from SystemConfiguration (tests replace it).
-    nonisolated(unsafe) static var listServices: () -> [(id: String, name: String)] = {
+    /// Enabled network services as (stable ID, current name), from SystemConfiguration (tests replace it).
+    /// nil when they can't be listed: then nothing is changed and no backup is touched (a failed listing must
+    /// never look like "every service was deleted").
+    nonisolated(unsafe) static var listServices: () -> [(id: String, name: String)]? = {
         guard let prefs = SCPreferencesCreate(nil, "WGToggle" as CFString, nil),
-              let all = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService] else { return [] }
+              let all = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService], !all.isEmpty else { return nil }
         return all.compactMap { s in
-            guard let id = SCNetworkServiceGetServiceID(s) as String?, let n = SCNetworkServiceGetName(s) as String? else { return nil }
+            guard SCNetworkServiceGetEnabled(s), let id = SCNetworkServiceGetServiceID(s) as String?,
+                  let n = SCNetworkServiceGetName(s) as String? else { return nil }
             return (id, n)
         }
+    }
+
+    static func services() throws -> [(id: String, name: String)] {
+        guard let s = listServices() else { throw wgErr("macOS didn't list the network services; DNS settings and their backup were left as they are") }
+        return s
     }
 
     /// Current name of a saved service: by ID, or (stores from 1.18/1.19) by name.
@@ -787,7 +795,7 @@ enum GlobalDNS {
     /// Throws if a restore didn't take (the backup is kept for the next attempt).
     static func settle(_ st: inout Store) throws {
         st.owners.removeAll { !live($0) }
-        let svcs = listServices()
+        let svcs = try services()
         guard let top = st.owners.last else {
             var failed: [String] = []
             for (key, saved) in st.original {
@@ -801,18 +809,21 @@ enum GlobalDNS {
             try? FileManager.default.removeItem(atPath: path)
             return
         }
-        backUpNewServices(&st)
+        try backUpNewServices(&st, svcs)
         try save(st)
-        let failed = st.original.keys.compactMap { name(for: $0, in: svcs) }.filter { !set($0, Saved(servers: top.servers, search: top.search)) }.sorted()
+        // every enabled service gets the tunnel's DNS, or the connect fails (no service may keep other DNS servers)
+        let failed = svcs.filter { !set($0.name, Saved(servers: top.servers, search: top.search)) }.map(\.name).sorted()
         if !failed.isEmpty { throw wgErr("couldn't set the tunnel's DNS for \(failed.joined(separator: ", "))") }
     }
 
-    /// Services seen for the first time get their settings saved; one whose settings can't be read isn't touched.
-    static func backUpNewServices(_ st: inout Store) {
-        for svc in listServices() where st.original[svc.id] == nil && st.original[svc.name] == nil {
-            if var c = current(svc.name) { c.name = svc.name; st.original[svc.id] = c }
-            else { print("[!] can't read DNS settings of \(svc.name); leaving it alone") }
+    /// Services seen for the first time get their settings saved. One whose settings can't be read stops the
+    /// change: every service must have a backup before any is changed.
+    static func backUpNewServices(_ st: inout Store, _ svcs: [(id: String, name: String)]) throws {
+        var unreadable: [String] = []
+        for svc in svcs where st.original[svc.id] == nil && st.original[svc.name] == nil {
+            if var c = current(svc.name) { c.name = svc.name; st.original[svc.id] = c } else { unreadable.append(svc.name) }
         }
+        if !unreadable.isEmpty { throw wgErr("can't read the DNS settings of \(unreadable.joined(separator: ", ")), so no DNS was changed") }
     }
 
     static func take(name: String, iface: String, servers: [String], search: [String]) throws {
@@ -822,8 +833,8 @@ enum GlobalDNS {
         case .missing: st = Store()
         case .ok(let s): st = s
         }
-        backUpNewServices(&st)
-        guard !st.original.isEmpty else { throw wgErr("couldn't read any network service's DNS settings, so none were changed") }
+        try backUpNewServices(&st, try services())
+        guard !st.original.isEmpty else { throw wgErr("no network service to set DNS on") }
         try save(st)   // originals are on disk before anything changes
         st.owners.removeAll { $0.name == name }
         st.owners.append(Owner(name: name, iface: iface, servers: servers, search: search))

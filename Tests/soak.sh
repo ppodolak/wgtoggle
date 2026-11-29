@@ -1,7 +1,8 @@
 #!/bin/bash
 # Long-running stability test (CI: weekly and on demand). Repeats mixed WireGuard work for SOAK_MINUTES (default 20):
 # a real handshake between two tunnels, global DNS taken and given back, the kill switch following connects and
-# disconnects, multi-tunnel up/down; then the OpenVPN end-to-end suite. After every round the system must be back
+# disconnects, multi-tunnel up/down; then the OpenVPN end-to-end suite with a mixed-protocol run (OpenVPN and two
+# WireGuard tunnels up together for MIXED_MINUTES, default 10, with CPU and memory of the tunnel processes). After every round the system must be back
 # where it started: no tunnel interfaces, routes, wireguard-go processes, runtime state or DNS changes left.
 # Needs: wireguard-go, openvpn, ./build.sh done, passwordless sudo.
 set -euo pipefail
@@ -47,5 +48,5 @@ while [ "$(date +%s)" -lt "$end" ]; do
 done
 rm -f "$CONF_DIR"/soak?.conf
 echo "WireGuard soak: $round rounds clean"
-Tests/openvpn-integration.sh
+MIXED_MINUTES=${MIXED_MINUTES:-10} Tests/openvpn-integration.sh
 echo "SOAK PASSED"

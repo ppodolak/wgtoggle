@@ -59,3 +59,13 @@ There's no Xcode project. The app is plain Swift compiled with `swiftc`:
 ## Releases
 
 Maintainers tag a version (`git tag v1.4.0 && git push origin v1.4.0`). CI builds the DMG, publishes the release and updates the Homebrew cask.
+
+## Long runs, reboots and sleep
+
+CI runs `Tests/soak.sh` weekly (WireGuard rounds against a clean baseline, then OpenVPN and two WireGuard tunnels up together, with CPU and memory of the tunnel processes). For a 24-hour run, start the **soak** workflow by hand with `mixed_minutes: 1440` and `self_hosted: true` on a Mac registered as a self-hosted runner (GitHub-hosted runners stop after a few hours).
+
+Real reboots, sleep/wake and Wi-Fi/Ethernet changes need a real Mac. With passwordless mode, a protected tunnel and `wgtoggle killswitch boot on`:
+1. Restart. Before logging in nothing protected may get through; after logging in, `wgtoggle killswitch verify` says `enforced`.
+2. Sleep for a few minutes, wake, and check `wgtoggle status` and `wgtoggle killswitch verify` again.
+3. Switch between Wi-Fi and Ethernet with a full tunnel up; it must stay up and `wgtoggle dns` / `scutil --dns` must still show its DNS.
+

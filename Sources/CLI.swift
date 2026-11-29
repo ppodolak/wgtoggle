@@ -220,7 +220,7 @@ enum CLI {
                 // boot on|off: enforce the kill switch from startup (passwordless mode)
                 guard let v = rest.dropFirst().first, ["on", "off", "status"].contains(v) else { fputs("usage: wgtoggle killswitch boot on|off|status\n", stderr); return 2 }
                 if v == "status" { print("enforced from startup: \(KillSwitch.bootEnabled ? "yes" : "no")"); return 0 }
-                guard Helper.isInstalled && Helper.installedVersion >= 16 else { fputs("wgtoggle killswitch boot: needs passwordless mode (helper v16)\n", stderr); return 1 }
+                guard Helper.isInstalled && Helper.installedVersion >= 17 else { fputs("wgtoggle killswitch boot: needs passwordless mode (helper v17)\n", stderr); return 1 }
                 do { print(try Helper.run(["killswitch-boot", v]), terminator: ""); return 0 } catch { fputs("\(error.localizedDescription)\n", stderr); return 1 }
             }
             if ["mode", "allow", "disallow", "resolver"].contains(sub) {
@@ -267,7 +267,7 @@ enum CLI {
             case "verify":
                 // what pf really enforces: enforced | off | pf-disabled | anchor-not-evaluated | rules-missing | rules-modified
                 do {
-                    let out = Helper.isInstalled && Helper.installedVersion >= 16
+                    let out = Helper.isInstalled && Helper.installedVersion >= 17
                         ? try Helper.run(["killswitch-status"]) : try sudoRoot(KillSwitch.command(["--status"]))
                     let st = KillSwitch.parseEnforcement(out)
                     print("kill switch: \(st.summary)")

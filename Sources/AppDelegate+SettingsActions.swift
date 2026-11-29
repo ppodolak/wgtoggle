@@ -122,7 +122,7 @@ extension AppDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard a.runModal() == .alertFirstButtonReturn else { return }
         Log.info("installing helper; moving: \(movable.map(\.name).joined(separator: ", "))")
-        runTask(what: "install helper", status: "Installing helper…") { try Helper.install(movingConfigs: movable) }
+        runTask(what: "install helper", status: "Installing helper…") { try self.installApproving(movingConfigs: movable) }
     }
 
     /// Root-owned copies of the WireGuard core & co. without the sudo rule: password prompts stay, but nothing
@@ -133,14 +133,34 @@ extension AppDelegate {
             runTask(what: "remove tool copies", status: "Removing…") { try runAsAdmin("rm -rf \(shellQuote(Helper.dir))") }
         } else {
             guard confirm("Install root-owned copies of WGToggle's WireGuard core and wireguard-go (and openvpn) into \(Helper.dir)?\n\nConnecting still asks for your password, but uses these copies instead of Homebrew's user-writable files. Re-run after brew upgrade wireguard-tools.", button: "Install") else { return }
-            runTask(what: "install tool copies", status: "Installing…") { try Helper.install(movingConfigs: [], sudoers: false) }
+            runTask(what: "install tool copies", status: "Installing…") { try self.installApproving(movingConfigs: [], sudoers: false) }
+        }
+    }
+
+    /// Installs the helper with verified tools. If that fails only because they couldn't be downloaded (offline),
+    /// asks whether to use the local Homebrew copies instead; a checksum mismatch or anything else aborts.
+    /// Runs off the main thread (the question is asked on main).
+    nonisolated func installApproving(movingConfigs: [Tunnel], sudoers: Bool = true) throws -> String {
+        do { return try Helper.install(movingConfigs: movingConfigs, sudoers: sudoers) }
+        catch where Helper.needsOfflineApproval(error) {
+            var ok = false
+            DispatchQueue.main.sync { MainActor.assumeIsolated {
+                ok = self.confirm("""
+                    Verified tools couldn't be downloaded (are you offline?).
+
+                    Install anyway with the copies from your local Homebrew folder? They will run as root, but WGToggle can't check that they're Homebrew's real builds. You can update the helper again later, when online, to replace them with verified ones.
+                    """, button: "Use Unverified Copies")
+            } }
+            guard ok else { throw NSError(domain: "WGToggle", code: -128, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
+            Log.warn("helper install: the user approved unverified local tool copies")
+            return try Helper.install(movingConfigs: movingConfigs, sudoers: sudoers, allowUnverified: true)
         }
     }
 
     /// Reinstall the helper (newer script, fresh copies of the Homebrew tools). One admin prompt.
     @objc func updateHelper() {
         Log.info("updating helper to v\(Helper.currentVersion)")
-        runTask(what: "update helper", status: "Updating helper…") { try Helper.install(movingConfigs: []) }
+        runTask(what: "update helper", status: "Updating helper…") { try self.installApproving(movingConfigs: []) }
     }
 
     @objc func checkForUpdatesManual() { checkForUpdates(manual: true) }

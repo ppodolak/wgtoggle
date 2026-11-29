@@ -95,7 +95,7 @@ jobs:
       - name: OpenVPN end to end (real servers, every login type)
         run: |
           brew install openvpn
-          Tests/openvpn-integration.sh
+          MIXED_MINUTES=2 Tests/openvpn-integration.sh
 
   release:
     needs: [build, integration]

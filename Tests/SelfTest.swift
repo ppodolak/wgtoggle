@@ -4,7 +4,7 @@ import CoreImage
 
 // Installer tests copy this very binary as "wgtoggle-root" and call it with tool arguments ("bottles", "wgcore",
 // …). It must never run the suite again from there (that recursed without end): act as a tool that fails.
-if CommandLine.arguments.count > 1 { exit(1) }
+if CommandLine.arguments.count > 1 { exit(CommandLine.arguments[1] == "bottles" ? 3 : 1) }
 
 var failures = 0
 func check(_ cond: Bool, _ name: String) {
@@ -111,7 +111,8 @@ if findBinary("wireguard-go") == nil {
     try! "[Interface]\nPrivateKey = A\n".write(toFile: T + "/src/a.conf", atomically: true, encoding: .utf8)
     try! "[Interface]\nPrivateKey = B\n".write(toFile: T + "/src/b.conf", atomically: true, encoding: .utf8)
     func script(breakCheck: Bool = false) -> String {
-        var x = Helper.installer(user: NSUserName(), moveFrom: [T + "/src/a.conf", T + "/src/b.conf"])
+        // the test binary stands in for wgtoggle-root and "fails" its bottles download like an offline Mac (exit 3)
+        var x = Helper.installer(user: NSUserName(), moveFrom: [T + "/src/a.conf", T + "/src/b.conf"], allowUnverified: true)
         for (a, b) in [("/Library/PrivilegedHelperTools/wgtoggle", T + "/H"), ("/etc/sudoers.d/wgtoggle", T + "/sudoers"),
                        ("/etc/wireguard", T + "/etcwg"), ("/etc/openvpn", T + "/etcovpn"), ("mkdir -p /Library/PrivilegedHelperTools", "mkdir -p " + T),
                        ("chown -R root:wheel", ": chown"), ("chown root:wheel", ": chown"),
@@ -128,6 +129,9 @@ if findBinary("wireguard-go") == nil {
         try! p.run(); p.waitUntilExit(); return p.terminationStatus
     }
     let ex = { fm.fileExists(atPath: T + $0) }
+    // 0. offline without the user's approval: nothing installed, and the app is told it may ask
+    check(run(script().replacingOccurrences(of: "[[ 1 != 1 ]]", with: "[[ 0 != 1 ]]")) != 0 && !ex("/H") && !ex("/sudoers"),
+          "unverified tools aren't installed without approval")
     // 1. first install fails at the final check: nothing may be left behind
     check(run(script(breakCheck: true)) != 0 && !ex("/H") && !ex("/sudoers") && !ex("/etcwg/a.conf"), "failed first install leaves nothing")
     // 2. first install succeeds
@@ -487,6 +491,7 @@ do {
     try! """
     #!/bin/bash
     D=\(base)/svc
+    [ "${2:-}" = Broken ] && exit 1
     case "$1" in
       -listallnetworkservices) printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n' ;;
       -getdnsservers) [ -s $D/dns ] && cat $D/dns || echo "There aren't any DNS Servers set on $2." ;;
@@ -518,6 +523,10 @@ do {
     check(GlobalDNS.repair().contains("damaged") && FileManager.default.fileExists(atPath: GlobalDNS.path)
           && GlobalDNS.repair(reset: true).contains("removed") && !FileManager.default.fileExists(atPath: GlobalDNS.path), "only --reset drops a damaged backup")
     // renamed service: still restored (by its ID); a 1.19 store keyed by name works too
+    // service discovery failing must not count as "all services deleted"
+    GlobalDNS.listServices = { nil }
+    var stKeep = GlobalDNS.Store(original: ["SVC-1": .init(servers: ["9.9.9.9"], search: ["home.test"])], owners: [])
+    check((try? GlobalDNS.settle(&stKeep)) == nil && stKeep.original["SVC-1"] != nil, "a failed service listing keeps the backup")
     GlobalDNS.listServices = { [("SVC-1", "Wi-Fi Renamed")] }
     try? FileManager.default.removeItem(atPath: GlobalDNS.path)
     _ = GlobalDNS.set("Wi-Fi", .init(servers: ["10.1.1.1"], search: ["x"]))
@@ -537,6 +546,13 @@ do {
     let oldLive = GlobalDNS.isLive
     GlobalDNS.isLive = { _ in true }
     check((try? GlobalDNS.settle(&st3)) == nil, "a tunnel's DNS that can't be applied fails (so the connect is undone)")
+    try? FileManager.default.removeItem(atPath: base + "/FAIL")
+    // a service whose settings can't be read stops the change (no service may keep outside DNS)
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi"), ("SVC-2", "Broken")] }
+    try? FileManager.default.removeItem(atPath: GlobalDNS.path)
+    check((try? GlobalDNS.take(name: "x", iface: "utun99", servers: ["1.1.1.1"], search: [])) == nil
+          && GlobalDNS.current("Wi-Fi")?.servers != ["1.1.1.1"], "an unreadable service blocks the DNS change everywhere")
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi")] }
     GlobalDNS.isLive = oldLive
     try? FileManager.default.removeItem(atPath: base + "/FAIL")
     GlobalDNS.listServices = oldList
@@ -552,6 +568,11 @@ check(Bottles.homebrewDependency("@@HOMEBREW_PREFIX@@/opt/openssl@4/lib/libssl.4
       && Bottles.homebrewDependency("/usr/lib/libSystem.B.dylib") == nil, "Homebrew library references in bottles")
 check(Helper.installer(user: "t", moveFrom: []).contains("bottles \"$NEW\"") && Helper.installer(user: "t", moveFrom: []).contains("NOT verified"),
       "installer uses verified bottles, falls back visibly")
+check(Bottles.Failure.mismatch("x").exitCode == 4 && Bottles.Failure.offline("x").exitCode == 3 && Bottles.Failure.unsupported("x").exitCode == 5
+      && Bottles.classify(URLError(.notConnectedToInternet)).exitCode == 3 && Bottles.classify(NSError(domain: "x", code: 1)).exitCode == 4,
+      "verification failures are told apart (only offline may fall back)")
+check(Helper.installer(user: "t", moveFrom: []).contains("[[ 0 != 1 ]]") && Helper.installer(user: "t", moveFrom: [], allowUnverified: true).contains("[[ 1 != 1 ]]")
+      && Helper.installer(user: "t", moveFrom: []).contains("elif [[ $brc != 3 ]]; then"), "unverified copies only with approval; mismatches always abort")
 check(Helper.script.contains("killswitch-boot)") && KillSwitch.bootPlistText.contains("<string>--boot</string>"), "boot-time kill switch wiring")
 
 print("traffic history")
