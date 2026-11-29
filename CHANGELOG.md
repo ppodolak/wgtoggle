@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.15.0 - 2026-11-29
+
+### Added
+- **OpenVPN support.** `.ovpn` configs run next to WireGuard tunnels with the same menu, profiles, auto-connect, health and connectivity checks, Network Inspector and CLI.
+  - Every login type: certificate only, username/password, encrypted private key, static challenge (OTP), server challenge (CRV1). Logins can be remembered in the Keychain; OTP codes never are.
+  - Pushed DNS (`dhcp-option DNS` + `DOMAIN`) becomes split DNS, shared safely with WireGuard tunnels.
+  - Import inlines referenced certificate/key files; `openvpn` is installed with Homebrew when needed.
+  - Passwordless mode (helper v8) includes a root-owned `openvpn` and `/etc/openvpn`.
+  - CLI logins from `WGTOGGLE_OVPN_*` environment variables, the Keychain or the terminal.
+- `wgtoggle import FILE [NAME]` for WireGuard and OpenVPN configs.
+- Network Inspector shows live routes from the routing table (including server-pushed ones) and the tunnel type.
+- CI: real OpenVPN servers on every runner, connecting with each login type, wrong password, pushed routes and DNS, and the passwordless helper.
+
 ## 1.14.3 - 2026-11-29
 
 ### Fixed

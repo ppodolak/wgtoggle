@@ -41,6 +41,7 @@ There's no Xcode project. The app is plain Swift compiled with `swiftc`:
 | `Sources/AppDelegate+*.swift` | menu bar, tunnel actions, config editing, settings |
 | `Sources/Core.swift` | tunnels, config parsing, conflicts, hook approval, logging, admin commands |
 | `Sources/CLI.swift` | `wgtoggle` command line tool |
+| `Sources/OpenVPN.swift` | OpenVPN configs, launch, management interface, logins, Keychain |
 | `Sources/Helper.swift` | passwordless mode |
 | `Sources/Stats.swift` | traffic counters, stuck detection |
 | `Sources/Features.swift` | split DNS, profiles, auto-connect, updates, shortcut, QR |

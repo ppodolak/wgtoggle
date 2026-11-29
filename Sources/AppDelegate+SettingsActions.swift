@@ -164,7 +164,7 @@ extension AppDelegate {
             a[.foregroundColor] = NSColor.linkColor
             return NSAttributedString(string: text, attributes: a)
         }
-        let credits = NSMutableAttributedString(string: "Run several WireGuard tunnels at once from the menu bar.\n\n", attributes: base)
+        let credits = NSMutableAttributedString(string: "Run several WireGuard and OpenVPN tunnels at once from the menu bar.\n\n", attributes: base)
         credits.append(NSAttributedString(string: "Paweł Podolak\n", attributes: base))
         credits.append(link("p.podolak@gmail.com", "mailto:p.podolak@gmail.com?subject=WGToggle%20\(version)"))
         credits.append(NSAttributedString(string: "\n", attributes: base))

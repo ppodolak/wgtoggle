@@ -16,9 +16,11 @@ enum Demo {
     static let up = Set((CommandLine.arguments.first { $0.hasPrefix("--demo-up=") }?.dropFirst(10)
         .split(separator: ",").map(String.init)) ?? ["dev", "prod"])
     static let tunnels = ["dev", "homelab", "prod"].map { Tunnel(name: $0, path: "/opt/homebrew/etc/wireguard/\($0).conf") }
+        + [Tunnel(name: "office", path: "/opt/homebrew/etc/openvpn/office.ovpn")]
     static let stats: [String: TunnelStats] = [
         "dev": TunnelStats(iface: "utun6", address: "10.8.0.2", rx: 48_312_005, tx: 6_220_114, handshake: Date().addingTimeInterval(-14)),
         "prod": TunnelStats(iface: "utun7", address: "10.20.0.5", rx: 2_093_440, tx: 731_902, handshake: Date().addingTimeInterval(-41)),
+        "office": TunnelStats(iface: "utun8", address: "10.77.0.6", rx: 915_210, tx: 288_004, ovpnState: "CONNECTED"),
     ]
 }
 

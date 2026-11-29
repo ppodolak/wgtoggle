@@ -2,9 +2,9 @@
 
 <h1 align="center">WGToggle</h1>
 
-<p align="center"><b>Multiple WireGuard VPNs. One macOS menu bar.</b></p>
+<p align="center"><b>Multiple WireGuard and OpenVPN tunnels. One macOS menu bar.</b></p>
 
-Run several WireGuard tunnels at the same time on macOS. Keep your development, production and private networks connected side by side and manage them from the menu bar: toggle one or all, see live traffic, catch stuck tunnels, and add new configs without opening a terminal.
+Run several WireGuard and OpenVPN tunnels at the same time on macOS. Keep your development, production and private networks connected side by side and manage them from the menu bar: toggle one or all, see live traffic, catch stuck tunnels, and add new configs without opening a terminal.
 
 ```bash
 brew install --cask ppodolak/tap/wgtoggle
@@ -32,6 +32,7 @@ brew install --cask ppodolak/tap/wgtoggle
 - [Usage](#usage)
 - [Why WGToggle](#why-wgtoggle)
 - [Screenshots](#screenshots)
+- [OpenVPN](#openvpn)
 - [Running multiple tunnels](#running-multiple-tunnels)
 - [Command line](#command-line)
 - [Logs](#logs)
@@ -49,6 +50,7 @@ brew install --cask ppodolak/tap/wgtoggle
 ## Features
 
 - Menu bar status: monochrome icon that matches light and dark menu bars: outline = all down, half = some up, outline with a check = all up, outline with ! = a tunnel looks stuck. Hover to see which tunnels are up.
+- OpenVPN too: `.ovpn` configs next to WireGuard ones, with every login type (certificate, username/password, encrypted key, OTP, server challenges) and passwords in the Keychain (see [OpenVPN](#openvpn)).
 - Toggle one or all: click a tunnel to turn it on or off, or use **Connect All** / **Disconnect All**.
 - Add tunnels: import several `.conf` files at once, paste a config from your VPN portal, or drag files onto the app icon.
 - Conflict checks: warns before saving a config whose `AllowedIPs` overlap another tunnel, that routes `0.0.0.0/0`, or that sets a global `DNS =`.
@@ -128,6 +130,7 @@ The official WireGuard app for macOS is great when you need one tunnel at a time
 | | WGToggle | Official WireGuard app |
 |---|---|---|
 | Several tunnels up at the same time | Yes | One at a time |
+| OpenVPN next to WireGuard | Yes | No (separate app) |
 | Uses your existing `wg-quick` configs, including `PostUp`/`PostDown` hooks | Yes | Imports configs, no hooks |
 | Split DNS per domain (`/etc/resolver`) | Yes, can convert on import | No |
 | Overlap and DNS conflict warnings | Yes | No |
@@ -149,6 +152,35 @@ If you only ever use one tunnel, the official app is the simpler and more locked
 ![Network Inspector](docs/network-inspector.png)
 
 <sub>Screenshots use demo data (`--demo`), not real tunnels.</sub>
+
+## OpenVPN
+
+Import `.ovpn` files like WireGuard configs (Import Config Files…, paste, drag onto the app, or `wgtoggle import`). Certificates and keys the config refers to (`ca ca.crt`, `tls-auth ta.key 1`, …) are inlined, so the imported config is self-contained. If `openvpn` isn't installed, WGToggle installs it with Homebrew.
+
+Each OpenVPN tunnel runs as its own `openvpn` daemon. WGToggle talks to it over OpenVPN's management interface, a socket only you can use, to follow the connection and answer login questions:
+
+| Login | What you see |
+|---|---|
+| Certificate only | nothing, it just connects |
+| Username and password | a login dialog; **Remember in Keychain** stores them for next time |
+| Encrypted private key | a passphrase dialog (can be remembered) |
+| Static challenge (`static-challenge` in the config) | the login dialog gets a one-time code field; the code is never stored |
+| Server challenge (CRV1, e.g. "Enter the code from your app") | a dialog with the server's question |
+
+A wrong password asks again (three tries), and nothing is left running if you cancel. Passwords live only in your login Keychain (`WGToggle OpenVPN`) and are never written to disk.
+
+**Pushed DNS** (`dhcp-option DNS` + `dhcp-option DOMAIN`) becomes split DNS for those domains, the same way as for WireGuard, so it never takes over your other tunnels' DNS. A server that pushes DNS servers without a domain changes nothing. Routes the server pushes show up under **Live routes** in the Network Inspector.
+
+**Scripts** in a config (`up`, `down`, `plugin`, `script-security`, …) run as root, so they're shown for approval first, like WireGuard hooks. If a config has its own `up`/`down` scripts, WGToggle's pushed-DNS handling is off for it.
+
+Passwordless mode covers OpenVPN too: it adds a root-owned copy of `openvpn` and its libraries, and moves `.ovpn` configs into root-owned `/etc/openvpn`.
+
+From the command line, logins come from environment variables (for scripts and CI), the Keychain, or a prompt in the terminal:
+
+```bash
+WGTOGGLE_OVPN_USERNAME=alice WGTOGGLE_OVPN_PASSWORD=… WGTOGGLE_OVPN_OTP=123456 wgtoggle up office
+# also: WGTOGGLE_OVPN_KEY_PASSPHRASE, WGTOGGLE_OVPN_CHALLENGE
+```
 
 ## Running multiple tunnels
 
@@ -188,6 +220,7 @@ wgtoggle routes                # networks each tunnel routes through the VPN
 wgtoggle conflicts             # overlapping routes, default routes, shared DNS domains
 wgtoggle dns                   # active split-DNS resolvers
 wgtoggle dns repair            # clean up resolvers left by a crashed tunnel or a reboot
+wgtoggle import office.ovpn    # add a WireGuard .conf or OpenVPN .ovpn (refuses configs with scripts)
 wgtoggle check dev 10.8.0.1:22  # connectivity check for a tunnel (host:port or http(s) URL)
 wgtoggle health                # run all checks now (exit 1 if one fails)
 wgtoggle version               # app, wireguard-tools and helper versions
@@ -293,7 +326,7 @@ cd wgtoggle
 ./build.sh          # → build/WGToggle.app and build/WGToggle.dmg
 ```
 
-Run the tests with `Tests/run.sh` (`SANITIZE=thread Tests/run.sh` for Thread Sanitizer). `Tests/integration.sh` runs a real tunnel and the real helper install; it needs passwordless sudo, so it runs in CI on macOS 15, macOS 26 and Intel. They cover config parsing, overlap checks, split-DNS conversion, QR decoding, version comparison and the helper's input checks.
+Run the tests with `Tests/run.sh` (`SANITIZE=thread Tests/run.sh` for Thread Sanitizer). `Tests/integration.sh` runs a real tunnel and the real helper install, and `Tests/openvpn-integration.sh` starts real OpenVPN servers and connects with every login type; both need passwordless sudo, so they run in CI on macOS 15, macOS 26 and Intel. They cover config parsing, overlap checks, split-DNS conversion, QR decoding, version comparison and the helper's input checks.
 
 CI (`.github/workflows/build.yml`) runs the tests and builds every push and pull request. Pushing a tag like `v1.4.0` builds with that version, publishes a GitHub Release with the DMG and its checksum, and updates the cask in [ppodolak/homebrew-tap](https://github.com/ppodolak/homebrew-tap) (needs a `TAP_TOKEN` secret with write access to that repo):
 
@@ -318,6 +351,8 @@ WGToggle/
 │   ├── AppDelegate+SettingsActions.swift # settings, passwordless mode, updates, About
 │   ├── Core.swift            # tunnels, config parsing, conflicts, hook approval, logging, admin commands
 │   ├── CLI.swift             # wgtoggle command line tool
+│   ├── OpenVPN.swift         # OpenVPN: configs, launch, management interface, logins, Keychain
+│   ├── AppDelegate+OpenVPN.swift # OpenVPN login dialogs
 │   ├── LogExplorer.swift     # SwiftUI log window
 │   ├── Notify.swift          # connect/disconnect/error notifications
 │   ├── Helper.swift          # passwordless mode (helper, sudoers rule, installer)

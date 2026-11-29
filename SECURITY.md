@@ -35,6 +35,8 @@ How the app protects against these, and what it can't protect against, is descri
 |---|---|
 | Root via passwordless mode | sudo allows exactly one root-owned script; it accepts only `up`/`down`/`meta`/`status`/`dns-repair`/`version`, validates names, and only runs root-owned configs in `/etc/wireguard` |
 | Root via the tools wg-quick runs | system directories first in `PATH`; root-owned copies of `wg-quick`, `wg`, `wireguard-go`, `bash` and its libraries (passwordless mode or **Use Root-Owned wg-quick**) |
+| OpenVPN logins | asked over the management socket (root-owned folder, socket handed only to you and restricted to your user); passwords only in your login Keychain, OTP codes never stored |
+| OpenVPN scripts (`up`, `plugin`, …) | shown and approved per config hash, like WireGuard hooks; WGToggle's own DNS script is root-owned |
 | Root via config hooks (`PostUp`…) | shown and approved per config hash before they run; configs in `/etc/wireguard` are root-owned |
 | Private keys | configs `0600`; keys redacted from logs, exports and privileged job output before it reaches disk; `meta` never prints key lines |
 | Privileged job output | root-owned `0711` directory with an unguessable `0600` output file handed to you only when complete; removed a minute later |
