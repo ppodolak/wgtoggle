@@ -38,7 +38,7 @@ jobs:
 
       - name: Tests
         run: |
-          brew install wireguard-tools   # lets the installer transaction test run
+          brew install wireguard-go   # lets the installer transaction test run
           Tests/run.sh
 
       - name: Tests under Thread Sanitizer
@@ -72,7 +72,7 @@ jobs:
           path: build/WGToggle-*.dmg*
 
   integration:
-    # Real system: a real wg-quick tunnel, the CLI, the real helper install and helper-driven up/down,
+    # Real system: a real WireGuard tunnel (own core, no wg-quick), the CLI, the real helper install and helper-driven up/down,
     # plus the self-tests, on each macOS runner generation GitHub offers.
     strategy:
       fail-fast: false
@@ -86,7 +86,7 @@ jobs:
       - name: Integration test
         run: |
           sw_vers -productVersion
-          brew install wireguard-tools
+          brew install wireguard-go
           Tests/run.sh
           ./build.sh
           Tests/integration.sh
@@ -127,7 +127,7 @@ jobs:
           \`\`\`
           Or download \`WGToggle-$VERSION.dmg\` and drag WGToggle into Applications. The app is not notarized: on first launch right-click it and choose **Open**.
 
-          Requires macOS 13+ and Homebrew (wireguard-tools is installed automatically). Changes: [CHANGELOG.md](https://github.com/$REPO/blob/main/CHANGELOG.md).
+          Requires macOS 13+ and Homebrew (wireguard-go is installed automatically). Changes: [CHANGELOG.md](https://github.com/$REPO/blob/main/CHANGELOG.md).
           NOTES
           # Idempotent, so a failed run can simply be re-run.
           if gh release view "$GITHUB_REF_NAME" --repo "$REPO" > /dev/null 2>&1; then

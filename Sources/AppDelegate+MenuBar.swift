@@ -9,15 +9,15 @@ extension AppDelegate {
         let menu = target ?? self.menu
         menu.removeAllItems()
 
-        if findBinary("wg-quick") == nil {
+        if findBinary("wireguard-go") == nil && !Helper.toolsInstalled {
             if installing {
-                menu.addItem(disabled("Installing wireguard-tools…"))
+                menu.addItem(disabled("Installing wireguard-go…"))
             } else if findBinary("brew") == nil {
-                menu.addItem(disabled("wg-quick not found — Homebrew required"))
+                menu.addItem(disabled("wireguard-go not found: Homebrew required"))
                 menu.addItem(item("Get Homebrew…", #selector(openBrew)))
             } else {
                 if let installError { menu.addItem(disabled("Install failed: \(installError.prefix(60))")) }
-                menu.addItem(item("Install wireguard-tools", #selector(installToolsAction)))
+                menu.addItem(item("Install wireguard-go", #selector(installToolsAction)))
             }
             menu.addItem(.separator())
         }
@@ -37,7 +37,7 @@ extension AppDelegate {
                 mi.state = t.isUp ? .on : .off
                 mi.representedObject = t.path
                 mi.toolTip = t.path
-                mi.isEnabled = findBinary("wg-quick") != nil && busy == nil
+                mi.isEnabled = (t.isOpenVPN || findBinary("wireguard-go") != nil || Helper.toolsInstalled) && busy == nil
                 mi.attributedTitle = tunnelTitle(t)
                 menu.addItem(mi)
                 // Hold ⌥ to copy the tunnel's IP instead.
@@ -231,7 +231,7 @@ extension AppDelegate {
         return submenu("Settings", [
             Helper.needsUpdate ? item("Update Passwordless Helper…", #selector(updateHelper))
                 : toggle("Passwordless Mode", Helper.isInstalled, #selector(togglePasswordless)),
-            toggle("Use Root-Owned wg-quick", Helper.toolsInstalled, #selector(toggleTrustedTools)),
+            toggle("Use Root-Owned VPN Tools", Helper.toolsInstalled, #selector(toggleTrustedTools)),
             toggle("Keep Private Keys in Keychain", KeyVault.enabled && !Helper.isInstalled, #selector(toggleKeysInKeychain)),
             toggle("Restart Stuck Tunnels Automatically", AutoConnect.restartStuck, #selector(toggleAutoRestart)),
             .separator(),

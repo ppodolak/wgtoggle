@@ -85,16 +85,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if demoMode {
             try? FileManager.default.removeItem(at: Log.file)
-            for (lvl, msg) in [("i", "WGToggle \(Updates.current) started; tunnels: dev, homelab, prod"), ("i", "wg-quick up: dev"),
-                               ("i", "dev is now UP"), ("i", "wg-quick up: prod"), ("i", "prod is now UP"),
+            for (lvl, msg) in [("i", "WGToggle \(Updates.current) started; tunnels: dev, homelab, prod"), ("i", "up dev"),
+                               ("i", "dev is now UP"), ("i", "up prod"), ("i", "prod is now UP"),
                                ("w", "homelab has unapproved hooks (2 lines), asking user"), ("i", "user approved hooks for homelab"),
-                               ("e", "wg-quick up failed"), ("w", "prod looks stuck: traffic goes out but nothing comes back"),
+                               ("e", "up homelab failed"), ("w", "prod looks stuck: traffic goes out but nothing comes back"),
                                ("i", "restart prod ok")] {
                 lvl == "i" ? Log.info(msg) : lvl == "w" ? Log.warn(msg) : Log.error(msg, detail: "Endpoint not reachable")
             }
         }
-        if findBinary("wg-quick") == nil {
-            Log.warn("wg-quick not found in \(binDirs)")
+        if findBinary("wireguard-go") == nil && !Helper.toolsInstalled {
+            Log.warn("wireguard-go not found in \(binDirs)")
             installTools()
         }
     }
@@ -109,7 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tunnels = listTunnels()
         let up = tunnels.filter { $0.isUp }
 
-        // Log state changes, including ones made outside the app (e.g. wg-quick in a terminal).
+        // Log state changes, including ones made outside the app (e.g. wgtoggle in a terminal).
         // "Unknown" (e.g. the first second after launch, before the helper answered) is not a change:
         // keep the last known value instead of reporting a disconnect/connect (or auto-reconnecting).
         var state = lastState.filter { s in tunnels.contains { $0.name == s.key } }

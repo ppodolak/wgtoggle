@@ -23,7 +23,8 @@ enum CLI {
           killswitch [on|off NAME…]  block a tunnel's networks while it's down (status, apply, disable)
           check NAME [TARGET]   show or set a connectivity check (host:port or http(s) URL); --clear removes it
           health                run every configured check now (exit 1 if one fails, 4 if a state is unknown)
-          version               app and wireguard-tools versions
+          version               app, wireguard-go and helper versions
+          genkey | pubkey       WireGuard keys (pubkey reads a private key on stdin)
           diagnose              status plus app settings (no keys are printed)
 
         Exit codes: 0 ok, 1 failed or problems found (profile: previous tunnels restored),
@@ -111,6 +112,12 @@ enum CLI {
             return 0
         case "import":
             return importConfig(rest)
+        case "genkey":
+            print(WGKeys.generate()); return 0
+        case "pubkey":
+            let k = (readLine() ?? "").trimmingCharacters(in: .whitespaces)
+            guard let pub = WGKeys.publicKey(k) else { fputs("wgtoggle pubkey: not a WireGuard private key\n", stderr); return 1 }
+            print(pub); return 0
         case "hop":
             // hop NAME [VIA | --clear]: connect NAME through VIA (multi-hop)
             let known = Set(listTunnels().map(\.name))
@@ -191,12 +198,12 @@ enum CLI {
             return rc
         case "version":
             print("WGToggle \(Updates.current)")
-            if let wg = findBinary("wg") {
+            if let wgo = Helper.toolsInstalled ? "\(Helper.dir)/wireguard-go" : findBinary("wireguard-go") {
                 let p = Process(); let pipe = Pipe()
-                p.executableURL = URL(fileURLWithPath: wg); p.arguments = ["--version"]; p.standardOutput = pipe
+                p.executableURL = URL(fileURLWithPath: wgo); p.arguments = ["--version"]; p.standardOutput = pipe
                 try? p.run(); p.waitUntilExit()
-                print(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: " ").prefix(2).joined(separator: " "))
-            } else { print("wireguard-tools not installed") }
+                print(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+            } else { print("wireguard-go not installed (brew install wireguard-go)") }
             print("passwordless helper: \(Helper.isInstalled ? "v\(Helper.installedVersion)\(Helper.needsUpdate ? " (update available in the app)" : "")" : "not installed")")
             return 0
         case "diagnose":

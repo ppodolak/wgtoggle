@@ -8,7 +8,8 @@ import CryptoKit
 //
 //   /Library/PrivilegedHelperTools/wgtoggle/
 //     wgtoggle-helper        root:wheel 0755  validates args, only runs root-owned /etc/wireguard/<name>.conf
-//     wg-quick, wg, bash,    root-owned COPIES of the Homebrew tools (Homebrew files are user-writable,
+//     wgtoggle-root,         root-owned COPIES of this app's binary (WireGuard core) and wireguard-go
+//     wireguard-go, openvpn  (+ openvpn and its libraries); the originals are user-writable,
 //     wireguard-go, lib/     so running them as root without a password would hand root to any user process)
 //   /etc/sudoers.d/wgtoggle  "<user> ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/wgtoggle/wgtoggle-helper"
 //   /etc/wireguard/          root:wheel 0755, configs root:wheel 0600
@@ -54,12 +55,13 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 10 ;;
+      version) echo 11 ;;
       dns-repair)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash -c \#(shellQuote(SplitDNS.repairScript())) ;;
       up|down)
         check_conf
-        exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/bash" "$H/wg-quick" "$cmd" "$conf" ;;
+        if [[ "$cmd" == up ]]; then exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/wgtoggle-root" wgcore up "$conf" "$name" "$H/wireguard-go"; fi
+        exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/wgtoggle-root" wgcore down "$name" ;;
       meta)
         # Routing/DNS/script lines for conflict checks. Never prints keys (WireGuard keys or OpenVPN key blocks).
         if [[ -e "/etc/openvpn/$name.ovpn" ]]; then
@@ -77,7 +79,7 @@ enum Helper {
         [[ -x "$H/openvpn" ]] || { echo "openvpn isn't part of the helper: update the helper after brew install openvpn" >&2; exit 2; }
         dns="$H/ovpn-dns.sh"
         if grep -qiE '^[[:space:]]*(up|down)[[:space:]]' "$conf"; then dns=""; fi
-        exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/bash" "$H/ovpn-launch" "$name" "$u" "$conf" "$H/openvpn" "$dns" ;;
+        exec /usr/bin/lockf -k -t 120 \#(rootLock) /bin/bash "$H/ovpn-launch" "$name" "$u" "$conf" "$H/openvpn" "$dns" ;;
       hop-route)
         # Multi-hop: host route for a VPN server through another tunnel's interface (no IFACE = remove).
         ip="${2:-}"; ifc="${3:-}"
@@ -95,22 +97,8 @@ enum Helper {
         pid="\#(OpenVPN.runDir)/$name.pid"
         if [[ -f "$pid" ]]; then kill "$(cat "$pid")" 2>/dev/null || true; fi ;;
       status)
-        # name iface latest-handshake rx tx   (no keys are printed)
-        emitted=0
-        for f in /var/run/wireguard/*.name; do
-          [[ -e "$f" ]] || continue
-          n=$(basename "$f" .name); i=$(cat "$f")
-          [[ -S "/var/run/wireguard/$i.sock" ]] || continue   # stale name file: wireguard-go is gone
-          hs=$("$H/wg" show "$i" latest-handshakes 2>/dev/null | awk '{print $2}' | sort -n | tail -1)
-          tr=$("$H/wg" show "$i" transfer 2>/dev/null | awk '{r+=$2; t+=$3} END {print r+0, t+0}')
-          echo "$n $i ${hs:-0} ${tr:-0 0}"; emitted=$((emitted + 1))
-          # one line per peer: peer NAME PUBLICKEY HANDSHAKE RX TX (public keys only; no `wg show dump`, it prints the private key)
-          "$H/wg" show "$i" latest-handshakes 2>/dev/null | while read -r k t; do
-            ptr=$("$H/wg" show "$i" transfer 2>/dev/null | awk -v k="$k" '$1 == k {print $2, $3}')
-            echo "peer $n $k ${t:-0} ${ptr:-0 0}"
-          done
-        done
-        echo "end $emitted" ;;   # completeness marker: number of tunnel lines above
+        # name iface latest-handshake rx tx, peer lines, end N (no keys are printed)
+        exec "$H/wgtoggle-root" wgcore status ;;   # completeness marker: number of tunnel lines above
       *) echo "usage: wgtoggle-helper up|down|meta|ovpn-up|ovpn-down NAME | status | dns-repair | version" >&2; exit 2 ;;
     esac
     """#
@@ -120,7 +108,8 @@ enum Helper {
     /// Root-owned tool copies exist (installed by passwordless mode or on their own).
     static var toolsInstalled: Bool {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: "\(dir)/wg-quick"), let a = try? fm.attributesOfItem(atPath: dir) else { return false }
+        guard fm.fileExists(atPath: "\(dir)/wgtoggle-root"), fm.fileExists(atPath: "\(dir)/wireguard-go"),
+              let a = try? fm.attributesOfItem(atPath: dir) else { return false }
         return (a[.ownerAccountID] as? Int) == 0
     }
 
@@ -191,10 +180,12 @@ enum Helper {
         COMMITTED=0
         trap 'rc=$?; if [[ $rc -ne 0 && $COMMITTED == 0 ]]; then echo "install failed, rolling back" >&2; undo; fi' EXIT
         BREW=""
-        for p in /opt/homebrew /usr/local; do [[ -x "$p/bin/wg-quick" ]] && BREW="$p" && break; done
-        [[ -n "$BREW" ]] || { echo "wg-quick not found" >&2; exit 1; }
+        for p in /opt/homebrew /usr/local; do [[ -x "$p/bin/wireguard-go" ]] && BREW="$p" && break; done
+        [[ -n "$BREW" ]] || { echo "wireguard-go not found (brew install wireguard-go)" >&2; exit 1; }
         rm -rf "$NEW"; mkdir -p "$NEW/lib"
-        for b in wg-quick wg wireguard-go bash; do
+        # WGToggle's own core (this app's binary) and wireguard-go; nothing else is needed for WireGuard.
+        cp \#(shellQuote(Bundle.main.executablePath ?? CommandLine.arguments[0])) "$NEW/wgtoggle-root"
+        for b in wireguard-go; do
           src=$(/usr/bin/readlink -f "$BREW/bin/$b") || { echo "missing $b" >&2; exit 1; }
           cp "$src" "$NEW/$b"
         done
@@ -206,7 +197,7 @@ enum Helper {
         changed=1
         while [[ $changed == 1 ]]; do
           changed=0
-          for f in "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/openvpn "$NEW"/lib/*.dylib; do
+          for f in "$NEW"/wireguard-go "$NEW"/openvpn "$NEW"/lib/*.dylib; do
             [[ -f "$f" ]] || continue
             for dep in $(otool -L "$f" | awk 'NR>1 {print $1}' | grep -E '^(/opt/homebrew|/usr/local/(opt|Cellar|lib))' || true); do
               base=$(basename "$dep")
@@ -220,10 +211,9 @@ enum Helper {
           done
         done
         for l in "$NEW"/lib/*.dylib; do [[ -f "$l" ]] && install_name_tool -id "@loader_path/$(basename "$l")" "$l" 2>/dev/null; done
-        for f in "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/openvpn "$NEW"/lib/*.dylib; do [[ -f "$f" ]] && codesign -f -s - "$f" 2>/dev/null; done
+        for f in "$NEW"/wireguard-go "$NEW"/openvpn "$NEW"/lib/*.dylib; do [[ -f "$f" ]] && codesign -f -s - "$f" 2>/dev/null; done
         if [[ -f "$NEW/openvpn" ]]; then "$NEW/openvpn" --version > /dev/null || { echo "bundled openvpn does not run" >&2; exit 1; }; fi
-        "$NEW/bash" -c 'exit 0' || { echo "bundled bash does not run" >&2; exit 1; }
-        sed -i '' "1s|.*|#!$H/bash|" "$NEW/wg-quick"
+        "$NEW/wireguard-go" --version > /dev/null || { echo "copied wireguard-go does not run" >&2; exit 1; }
         cat > "$NEW/wgtoggle-helper" <<'HELPER'
         \#(script)
         HELPER
@@ -236,7 +226,7 @@ enum Helper {
         cat > "$NEW/killswitch.sh" <<'KILLSWITCH'
         \#(KillSwitch.script)
         KILLSWITCH
-        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wg-quick "$NEW"/wg "$NEW"/wireguard-go "$NEW"/bash "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-dns.sh "$NEW"/killswitch.sh
+        chown -R root:wheel "$NEW"; chmod -R go-w "$NEW"; chmod 755 "$NEW" "$NEW"/wgtoggle-root "$NEW"/wireguard-go "$NEW"/wgtoggle-helper "$NEW"/ovpn-launch "$NEW"/ovpn-dns.sh "$NEW"/killswitch.sh
         if [[ -f "$NEW/openvpn" ]]; then chmod 755 "$NEW/openvpn"; fi
         mkdir -p /Library/PrivilegedHelperTools
         touchpath "$H"; rm -rf "$H"; mv "$NEW" "$H"
@@ -244,7 +234,7 @@ enum Helper {
         \#(withRule ? sudoersAndConfigs(user: user, moves: moves) : "rm -f \(sudoers)")
         # post-install checks: tools run, helper answers
         # explicit exits: /bin/bash 3.2 does not apply set -e to a failing [[ ]]
-        "$H/bash" -c 'exit 0' || { echo "installed bash does not run" >&2; exit 1; }
+        "$H/wireguard-go" --version > /dev/null || { echo "installed wireguard-go does not run" >&2; exit 1; }
         [[ "$("$H/wgtoggle-helper" version)" == \#(currentVersion) ]] || { echo "installed helper does not answer" >&2; exit 1; }
         echo committed >> "$J"; /bin/sync; COMMITTED=1
         finish
@@ -306,7 +296,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 10
+    static let currentVersion = 11
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false

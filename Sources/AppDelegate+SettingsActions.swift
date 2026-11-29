@@ -36,7 +36,7 @@ extension AppDelegate {
 
     @objc func installToolsAction() { installTools() }
 
-    func installTools(formula: String = "wireguard-tools") {
+    func installTools(formula: String = "wireguard-go") {
         guard let brew = findBinary("brew"), !installing else { return }
         installing = true
         installError = nil
@@ -55,7 +55,7 @@ extension AppDelegate {
             p.waitUntilExit()
             DispatchQueue.main.async {
                 self.installing = false
-                if p.terminationStatus != 0 || (formula == "openvpn" ? OpenVPN.binary() : findBinary("wg-quick")) == nil {
+                if p.terminationStatus != 0 || (formula == "openvpn" ? OpenVPN.binary() : findBinary("wireguard-go")) == nil {
                     self.installError = out.split(separator: "\n").last.map(String.init) ?? "unknown error"
                     Log.error("brew install failed (exit \(p.terminationStatus))", detail: String(out.suffix(2000)))
                     Notify.error("Installing \(formula) failed", self.installError ?? "")
@@ -106,12 +106,12 @@ extension AppDelegate {
             Connecting and disconnecting will no longer ask for your password.
 
             One admin prompt now will:
-            • copy wg-quick, wg, wireguard-go and bash into \(Helper.dir) (root-owned)
+            • copy WGToggle's WireGuard core, wireguard-go (and openvpn) into \(Helper.dir) (root-owned)
             • allow only that helper in \(Helper.sudoers)
             • move your configs into \(Helper.configDir) (root-owned, so nothing running as you can change them)
 
             Adding, editing or removing tunnels will still ask for your password.
-            Re-run this after `brew upgrade wireguard-tools` to pick up new versions.
+            Re-run this after `brew upgrade wireguard-go` to pick up new versions.
             """
         a.addButton(withTitle: "Turn On")
         a.addButton(withTitle: "Cancel")
@@ -121,14 +121,14 @@ extension AppDelegate {
         runTask(what: "install helper", status: "Installing helper…") { try Helper.install(movingConfigs: movable) }
     }
 
-    /// Root-owned copies of wg-quick & co. without the sudo rule: password prompts stay, but nothing
+    /// Root-owned copies of the WireGuard core & co. without the sudo rule: password prompts stay, but nothing
     /// running as you can swap the tools that run as root.
     @objc func toggleTrustedTools() {
         if Helper.isInstalled { alert("Part of passwordless mode", "Passwordless mode already uses the root-owned copies. Turn it off to remove them."); return }
         if Helper.toolsInstalled {
             runTask(what: "remove tool copies", status: "Removing…") { try runAsAdmin("rm -rf \(shellQuote(Helper.dir))") }
         } else {
-            guard confirm("Install root-owned copies of wg-quick, wg, wireguard-go and bash into \(Helper.dir)?\n\nConnecting still asks for your password, but uses these copies instead of Homebrew's user-writable files. Re-run after brew upgrade wireguard-tools.", button: "Install") else { return }
+            guard confirm("Install root-owned copies of WGToggle's WireGuard core and wireguard-go (and openvpn) into \(Helper.dir)?\n\nConnecting still asks for your password, but uses these copies instead of Homebrew's user-writable files. Re-run after brew upgrade wireguard-tools.", button: "Install") else { return }
             runTask(what: "install tool copies", status: "Installing…") { try Helper.install(movingConfigs: [], sudoers: false) }
         }
     }

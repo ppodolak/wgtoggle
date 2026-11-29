@@ -151,7 +151,11 @@ final class HealthMonitor: @unchecked Sendable {
                 newStats[t.name] = s
                 continue
             }
-            if let h = helper[t.name] {
+            if let i = WGCore.iface(t.name) {   // WGToggle's own core: interface known without root
+                s.iface = i
+                s.address = table[i]?.addr ?? table[i]?.addrs.sorted().first
+                s.handshake = helper[t.name]?.handshake
+            } else if let h = helper[t.name] {
                 s.iface = h.iface
                 s.handshake = h.handshake
                 s.address = table[h.iface]?.addr ?? table[h.iface]?.addrs.sorted().first

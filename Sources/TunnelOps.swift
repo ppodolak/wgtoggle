@@ -12,13 +12,13 @@ enum TunnelOps {
         if Helper.isInstalled && t.path.hasPrefix(Helper.configDir + "/") { return try Helper.run(["up", t.name]) }
         let c = try KeyVault.connectPath(t)
         defer { c.cleanup() }
-        return try asRoot(wgQuick("up", c.path))
+        return try asRoot(wgCore("up", name: t.name, config: c.path))
     }
 
     static func down(_ t: Tunnel, asRoot: (String) throws -> String) throws -> String {
         if t.isOpenVPN { return OpenVPN.stop(t, asRoot: asRoot) }
         if Helper.isInstalled && t.path.hasPrefix(Helper.configDir + "/") { return try Helper.run(["down", t.name]) }
-        return try asRoot(wgQuick("down", t.path))
+        return try asRoot(wgCore("down", name: t.name))
     }
 
     /// Brings tunnels up; a tunnel set to hop through another one gets that one first, then host routes to
@@ -140,6 +140,7 @@ enum Hops {
     static func iface(of t: Tunnel) -> String? {
         let table = interfaceTable()
         if t.isOpenVPN { return OpenVPN.query(t.name)?.localIP.flatMap { ip in table.first { $0.value.addrs.contains(ip) }?.key } }
+        if let i = WGCore.iface(t.name) { return i }
         if Helper.isInstalled, let i = Helper.cachedStatus()?[t.name]?.iface { return i }
         return tunnelAddress(t.path).flatMap { a in table.first { $0.value.addrs.contains(a) }?.key }
     }

@@ -212,7 +212,7 @@ extension AppDelegate {
         Log.info("remove: \(t.name) (\(path))")
         var cmd = ""
         if t.isUp && t.isOpenVPN { _ = OpenVPN.stop(t.name) }
-        if t.isUp && !t.isOpenVPN { cmd = wgQuick("down", path) + "; " }
+        if t.isUp && !t.isOpenVPN { cmd = wgCore("down", name: t.name) + "; " }
         if t.isUp || (try? FileManager.default.removeItem(atPath: path)) == nil {
             run(cmd + "rm -f \(shellQuote(path))", what: "remove \(t.name)")
         }

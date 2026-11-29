@@ -22,7 +22,7 @@ extension AppDelegate {
         let verb = up ? "up" : "down"
         if up { allowed.forEach { userDisconnected.remove($0.name) } } else { allowed.forEach { userDisconnected.insert($0.name) } }
         allowed.forEach { sharedConfigSuspects.remove($0.name); stuckEpisodes[$0.name] = nil }   // user took over
-        Log.info("wg-quick \(verb): \(allowed.map(\.name).joined(separator: ", "))")
+        Log.info("\(verb): \(allowed.map(\.name).joined(separator: ", "))")
         let names = allowed.map(\.name).joined(separator: ", ")
         let ask = ovpnAsker()
         // Shared with the CLI: helper or admin, Keychain keys, OpenVPN, multi-hop ordering.
@@ -59,7 +59,7 @@ extension AppDelegate {
         let a = NSAlert()
         a.alertStyle = .warning
         a.messageText = "\(name) runs commands as root"
-        a.informativeText = "This config is new or changed since you last approved it. wg-quick will run these lines with administrator privileges:\n\n"
+        a.informativeText = "This config is new or changed since you last approved it. WGToggle will run these lines with administrator privileges:\n\n"
             + hooks.prefix(12).joined(separator: "\n") + (hooks.count > 12 ? "\n…" : "")
             + "\n\nOnly allow this if you trust where the config came from."
         a.addButton(withTitle: "Cancel")
@@ -86,7 +86,7 @@ extension AppDelegate {
         startBlink()
         CATransaction.flush()   // commit the pulse animation before main shows the password dialog
         // Always off the main thread: runAsAdmin shows its dialog on main and waits for the root job here,
-        // so the menu and icon stay responsive while an install or wg-quick runs.
+        // so the menu and icon stay responsive while an install or a connect runs.
         nonisolated(unsafe) let work = work   // runs once, on adminQueue only
         adminQueue.async {
             let failure: String?, cancelled: Bool

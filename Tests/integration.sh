@@ -1,6 +1,6 @@
 #!/bin/bash
-# Real-system test (CI runner with passwordless sudo): a real wg-quick tunnel, the CLI, the real
-# passwordless helper install, helper-driven up/down, and uninstall. Needs: wireguard-tools, ./build.sh done.
+# Real-system test (CI runner with passwordless sudo): a real WireGuard tunnel via WGToggle's own core, the CLI, the real
+# passwordless helper install, helper-driven up/down, and uninstall. Needs: wireguard-go (not wireguard-tools), ./build.sh done.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 APP=build/WGToggle.app
@@ -12,17 +12,18 @@ state() { "$W" status --json | python3 -c "import json,sys; print({t['name']: t[
 mkdir -p "$CONF_DIR"
 cat > "$CONF_DIR/ci.conf" <<CONF
 [Interface]
-PrivateKey = $(wg genkey)
+PrivateKey = $("$W" genkey)
 Address = 10.99.0.2/32
 
 [Peer]
-PublicKey = $(wg genkey | wg pubkey)
+PublicKey = $("$W" genkey | "$W" pubkey)
 Endpoint = 127.0.0.1:51820
 AllowedIPs = 10.99.1.0/24
 CONF
 chmod 600 "$CONF_DIR/ci.conf"
 
-echo "== CLI with Homebrew wg-quick (sudo)"
+echo "== CLI (WGToggle's own WireGuard core, no wg-quick)"
+! command -v wg-quick > /dev/null || fail "wg-quick must not be installed for this test"
 [[ "$(state ci)" == down ]] || fail "expected down before up"
 "$W" up ci
 [[ "$(state ci)" == up ]] || fail "expected up after wgtoggle up"
@@ -35,11 +36,11 @@ grep -q "10.99.1" <<< "$(netstat -rn -f inet)" || fail "route not installed"
 echo "== multi-hop: hopb reaches its server through ci"
 cat > "$CONF_DIR/hopb.conf" <<CONF
 [Interface]
-PrivateKey = $(wg genkey)
+PrivateKey = $("$W" genkey)
 Address = 10.97.0.2/32
 
 [Peer]
-PublicKey = $(wg genkey | wg pubkey)
+PublicKey = $("$W" genkey | "$W" pubkey)
 Endpoint = 192.0.2.10:51820
 AllowedIPs = 10.97.1.0/24
 CONF
@@ -70,11 +71,11 @@ grep -qi "^PrivateKey" "$CONF_DIR/ci.conf" || fail "key not restored to the file
 echo "== kill switch (real pf): a protected tunnel that's down blocks its networks"
 cat > "$CONF_DIR/ks.conf" <<CONF
 [Interface]
-PrivateKey = $(wg genkey)
+PrivateKey = $("$W" genkey)
 Address = 10.98.0.2/32
 
 [Peer]
-PublicKey = $(wg genkey | wg pubkey)
+PublicKey = $("$W" genkey | "$W" pubkey)
 Endpoint = 127.0.0.1:51821
 AllowedIPs = 1.1.1.1/32
 CONF

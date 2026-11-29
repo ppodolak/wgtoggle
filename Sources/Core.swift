@@ -7,7 +7,7 @@ import OSLog
 // Two sinks:
 //   • Unified log (Console.app, `log stream --predicate 'subsystem == "local.wgtoggle"'`)
 //   • ~/Library/Logs/WGToggle/wgtoggle.log (rotated at 1 MB, one backup kept)
-// Config contents and keys are NEVER logged — only names, paths, commands and wg-quick output.
+// Config contents and keys are NEVER logged — only names, paths, commands and their output.
 
 /// `--demo`: sample tunnels, stats and log for screenshots. Never reads real configs or the real log.
 let demoMode = CommandLine.arguments.contains("--demo")
@@ -86,13 +86,13 @@ enum Log {
 
 let binDirs = ["/opt/homebrew/bin", "/usr/local/bin"]
 let configDirs = ["/opt/homebrew/etc/wireguard", "/usr/local/etc/wireguard", "/etc/wireguard"]
-let runDir = "/var/run/wireguard"   // wg-quick (macOS) writes <name>.name here while a tunnel is up
+let runDir = "/var/run/wireguard"   // wireguard-go's sockets; older WGToggle (wg-quick) also kept <name>.name here
 
 func findBinary(_ name: String) -> String? {
     binDirs.map { "\($0)/\(name)" }.first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
-/// Where imported configs go: the Homebrew prefix that holds wg-quick.
+/// Where imported configs go.
 var preferredConfigDir: String {
     if Helper.isInstalled { return Helper.configDir }
     return FileManager.default.fileExists(atPath: "/opt/homebrew") ? configDirs[0] : configDirs[1]
@@ -114,6 +114,9 @@ struct Tunnel {
     var state: State {
         if demoMode { return Demo.up.contains(name) ? .up : .down }
         if isOpenVPN { return OpenVPN.isRunning(name) ? .up : .down }   // the daemon's pid file is per tunnel
+        // Brought up by WGToggle's own core: world-readable name file + live wireguard-go socket, per tunnel.
+        if WGCore.iface(name) != nil { return .up }
+        if FileManager.default.fileExists(atPath: "\(WGCore.runDir)/\(name).name") { return .down }   // stale: socket gone
         guard FileManager.default.fileExists(atPath: "\(runDir)/\(name).name") else { return .down }
         // Passwordless mode: the helper reads wg-quick's runtime file, i.e. the tunnel's real interface.
         if Helper.isInstalled {
@@ -152,7 +155,7 @@ func conflicts(name: String, conf: String, others: [(name: String, conf: String)
     var out: [String] = []
     let routes = tunnelRoutes(conf)
     for r in routes {
-        guard let c = parseCIDR(r) else { out.append("\(name): \(r) is not a valid network, wg-quick will reject it"); continue }
+        guard let c = parseCIDR(r) else { out.append("\(name): \(r) is not a valid network, it will be rejected"); continue }
         if c.bits == 0 { out.append("\(name): \(r) sends ALL \(c.bytes.count == 4 ? "IPv4" : "IPv6") traffic through it") }
     }
     let domains = resolverDomains(conf)
@@ -256,7 +259,7 @@ func confValues(_ conf: String, key: String) -> [String] {
     }
 }
 
-/// PreUp/PostUp/PreDown/PostDown lines — wg-quick runs these as root via bash.
+/// PreUp/PostUp/PreDown/PostDown lines: run as root via bash when the tunnel goes up/down.
 func hookLines(_ conf: String) -> [String] {
     conf.split(whereSeparator: \.isNewline).map(String.init).filter {
         $0.range(of: #"^\s*(PreUp|PostUp|PreDown|PostDown)\s*="#, options: [.regularExpression, .caseInsensitive]) != nil
@@ -323,21 +326,26 @@ enum HookApproval {
 /// NSAppleScript runs in-process, so macOS caches the authorization for a few minutes.
 /// Where root runs WireGuard tools from: the root-owned copies if installed, else Homebrew's.
 func toolsDir() -> String? {
-    Helper.toolsInstalled ? Helper.dir : (findBinary("wg-quick") as NSString?)?.deletingLastPathComponent
+    Helper.toolsInstalled ? Helper.dir : (findBinary("wireguard-go") as NSString?)?.deletingLastPathComponent
 }
 
-/// Shell command running wg-quick by absolute path with its bash 4+ (never via PATH lookup).
-func wgQuick(_ verb: String, _ path: String) -> String {
-    let d = toolsDir() ?? "/opt/homebrew/bin"
-    return "\(shellQuote(d + "/bash")) \(shellQuote(d + "/wg-quick")) \(verb) \(shellQuote(path))"
+/// Root shell command for WGToggle's own WireGuard core (no wg-quick): the root-owned copy of this binary
+/// when passwordless/trusted tools are installed, else this app's binary; wireguard-go likewise.
+func wgCore(_ verb: String, name: String, config: String? = nil) -> String {
+    let me = Helper.toolsInstalled ? "\(Helper.dir)/wgtoggle-root" : (Bundle.main.executablePath ?? CommandLine.arguments[0])
+    let wgo = Helper.toolsInstalled ? "\(Helper.dir)/wireguard-go" : (findBinary("wireguard-go") ?? "/opt/homebrew/bin/wireguard-go")
+    if verb == "up", let config {
+        return "\(shellQuote(me)) wgcore up \(shellQuote(config)) \(shellQuote(name)) \(shellQuote(wgo))"
+    }
+    return "\(shellQuote(me)) wgcore down \(shellQuote(name))"
 }
 
 @discardableResult
 func runAsAdmin(_ command: String, timeout: TimeInterval = 300) throws -> String {
     // Homebrew's tools are user-writable; prefer the root-owned copies from passwordless mode when present.
     // System directories FIRST: as root, `cp`, `install`, `shasum`… must never resolve to a user-writable
-    // Homebrew file. The WireGuard tools come last (only `wg`/`wireguard-go` live there), and wg-quick itself
-    // is always started by absolute path (see wgQuick()).
+    // Homebrew file. The VPN tools come last, and WGToggle's own core and wireguard-go are started by
+    // absolute path (see wgCore()).
     let full = "export PATH=/usr/bin:/bin:/usr/sbin:/sbin:\(toolsDir() ?? "/nonexistent"); \(command) 2>&1"
     // On the main thread (short reads like `cat`): run directly.
     if Thread.isMainThread { return try appleScriptAdmin(full) }

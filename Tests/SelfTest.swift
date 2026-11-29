@@ -98,8 +98,8 @@ check(red.contains("PrivateKey = <redacted>") && red.contains("presharedkey=<red
 check(Log.redact("wg-quick up wg-dev ok, 10.0.0.0/16") == "wg-quick up wg-dev ok, 10.0.0.0/16", "normal text untouched")
 
 print("installer transaction (as user, paths redirected to a temp dir)")
-if findBinary("wg-quick") == nil {
-    print("  skip (wireguard-tools not installed)")
+if findBinary("wireguard-go") == nil {
+    print("  skip (wireguard-go not installed)")
 } else {
     let T = NSTemporaryDirectory() + "wginst-\(UUID().uuidString.prefix(8))"
     let fm = FileManager.default
@@ -165,8 +165,9 @@ if findBinary("wg-quick") == nil {
 }
 
 print("privileged commands")
-let wq = wgQuick("up", "/tmp/a b.conf")
-check(wq.hasPrefix("'/") && wq.contains("/bash' '") && wq.hasSuffix("/wg-quick' up '/tmp/a b.conf'"), "wg-quick runs by absolute path with its own bash")
+let wq = wgCore("up", name: "dev", config: "/tmp/a b.conf")
+check(wq.hasPrefix("'/") && wq.contains("' wgcore up '/tmp/a b.conf' 'dev' '") && wq.hasSuffix("wireguard-go'"), "WireGuard core runs by absolute path, wireguard-go by absolute path")
+check(wgCore("down", name: "dev").hasSuffix("wgcore down 'dev'"), "core down command")
 
 print("hang protection")
 let started = Date()
@@ -323,6 +324,52 @@ check(LinkAction.parse(action: "up", argument: "dev", tunnels: tn, profiles: pn)
       && LinkAction.parse(action: "down-all", argument: "", tunnels: tn, profiles: pn) == .downAll, "wgtoggle:// actions")
 check(LinkAction.parse(action: "up", argument: "nope", tunnels: tn, profiles: pn) == nil
       && LinkAction.parse(action: "rm", argument: "dev", tunnels: tn, profiles: pn) == nil, "unknown tunnels and actions ignored")
+
+print("WireGuard core (no wg-quick)")
+do {
+    let priv = WGKeys.generate(), pub = WGKeys.publicKey(priv)!
+    check(Data(base64Encoded: priv)?.count == 32 && Data(base64Encoded: pub)?.count == 32 && WGKeys.publicKey(priv) == pub, "key generation (CryptoKit Curve25519)")
+    check(WGKeys.publicKey("QEGUjyj8aPnYT0Q/CF7sk90B8U1A7KJLCP+wtsgh83M=") == "f4WQCv2ylBfljG6o7fQht/67hwiEx4fl4IjLT1ZKOkI=", "public key matches `wg pubkey` for a known pair")
+    check(WGKeys.hex("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") == String(repeating: "00", count: 32) && WGKeys.hex("short") == nil, "base64 → hex for UAPI")
+    let conf = """
+    [Interface]
+    PrivateKey = \(priv)
+    Address = 10.7.0.2/32, fd07::2/128
+    DNS = 10.7.0.1, corp
+    MTU = 1380
+    ListenPort = 51900
+    PostUp = echo up %i %I  # comment kept in hooks
+    PreDown = echo down
+
+    [Peer]
+    PublicKey = \(pub)
+    PresharedKey = \(priv)
+    Endpoint = vpn.example.com:51820
+    AllowedIPs = 10.7.0.0/16, 10.7.5.0/24
+    PersistentKeepalive = 25
+
+    [Peer]
+    PublicKey = \(pub)
+    Endpoint = [2001:db8::9]:443
+    AllowedIPs = 0.0.0.0/0
+    """
+    let c = try! WGConfig.parse(conf)
+    check(c.addresses == ["10.7.0.2/32", "fd07::2/128"] && c.mtu == 1380 && c.listenPort == 51900 && c.dns == ["10.7.0.1"] && c.dnsSearch == ["corp"], "interface section")
+    check(c.postUp == ["echo up %i %I  # comment kept in hooks"] && c.preDown == ["echo down"], "hooks kept verbatim")
+    check(c.peers.count == 2 && c.peers[0].keepalive == 25 && c.peers[1].endpoint == "[2001:db8::9]:443", "peers")
+    let u = try! c.uapi(resolve: { $0 == "vpn.example.com" ? "203.0.113.7" : $0 })
+    check(u.hasPrefix("set=1\nprivate_key=\(WGKeys.hex(priv)!)\nreplace_peers=true\nlisten_port=51900\npublic_key=") && u.hasSuffix("\n\n"), "UAPI message header and terminator")
+    check(u.contains("endpoint=203.0.113.7:51820") && u.contains("endpoint=[2001:db8::9]:443") && u.contains("preshared_key=") && u.contains("persistent_keepalive_interval=25"), "UAPI endpoints (resolved, IPv6 bracketed), PSK, keepalive")
+    check(u.components(separatedBy: "replace_allowed_ips=true").count == 3 && u.contains("allowed_ip=10.7.5.0/24"), "UAPI allowed IPs per peer")
+    check(!u.contains(priv) && !u.contains(pub), "UAPI uses hex keys, never base64")
+    let r = c.routes
+    check(r.full4 && !r.full6 && r.routes == ["10.7.5.0/24", "10.7.0.0/16", "0.0.0.0/1", "128.0.0.0/1"], "routes: longest prefix first, full tunnel as two halves (\(r.routes))")
+    check((try? WGConfig.parse("[Interface]\nPrivateKey = nope\n")) == nil, "invalid key rejected")
+    check((try? WGConfig.parse("[Interface]\nPrivateKey = \(priv)\nTable = 51820\n")) == nil, "unsupported Table rejected")
+    var off = c; off.table = "off"
+    check(off.routes.routes.isEmpty, "Table = off adds no routes")
+    check(WGCore.splitEndpoint("[2001:db8::1]:51820")! == ("2001:db8::1", 51820) && WGCore.splitEndpoint("h.example:7")! == ("h.example", 7), "endpoint host/port")
+}
 
 print("restart backoff")
 let now = Date()
@@ -486,7 +533,7 @@ check(runHelper(["meta", "../../etc/passwd"]) == 2 && runHelper(["meta", "nosuch
 check(runHelper(["version"]) == 0, "helper version command")
 let metaGrep = Helper.script.split(separator: "\n").first { $0.contains("grep -iE") && $0.contains("AllowedIPs") } ?? ""
 check(!metaGrep.isEmpty && !metaGrep.contains("Key"), "helper meta only selects key-free lines")
-check(Helper.script.contains("[[ -S \"/var/run/wireguard/$i.sock\" ]] || continue"), "helper status skips stale name files")
+check(Helper.script.contains("exec \"$H/wgtoggle-root\" wgcore status"), "helper status comes from the WireGuard core (stale name files skipped there)")
 
 runOpenVPNTests()
 
