@@ -213,10 +213,13 @@ if "$W" killswitch verify > /dev/null 2>&1; then fail "tampered rules passed ver
 "$W" killswitch apply > /dev/null
 "$W" killswitch verify > /dev/null || fail "reloaded rules don't verify"
 # another firewall's "pass … quick" checked before Apple's anchors would win over ours: reported, not hidden
-{ echo "pass out quick inet proto udp from any to 192.0.2.250 port 9 no state"; cat /etc/pf.conf; } | sudo pfctl -q -f - 2>/dev/null
+# (pf wants filter rules after scrub/nat/rdr, so it goes right before Apple's anchor line)
+awk '/^anchor "com.apple\/\*"/ { print "pass out quick inet proto udp from any to 192.0.2.250 port 9 no state" } { print }' /etc/pf.conf \
+  | sudo pfctl -q -f - 2>/dev/null || fail "couldn't load a test rule ahead of Apple's anchors"
+"$W" killswitch apply > /dev/null   # loading the main ruleset may have reset the anchors
 out=$("$W" killswitch verify 2>&1) && fail "a rule ahead of ours passed verification"
 grep -q "bypassed" <<< "$out" || fail "override not reported: $out"
-sudo pfctl -q -f /etc/pf.conf 2>/dev/null
+sudo pfctl -q -f /etc/pf.conf 2>/dev/null || fail "couldn't restore /etc/pf.conf"
 "$W" killswitch apply > /dev/null
 "$W" killswitch verify > /dev/null || fail "rules don't verify after the other rule is gone"
 reachable() { for i in 1 2 3; do curl -sm10 -o /dev/null "$1" && return 0; sleep 2; done; return 1; }   # runner networks hiccup
