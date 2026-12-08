@@ -227,7 +227,7 @@ Modes and exceptions (`wgtoggle killswitch …`):
 | `mode strict` | full tunnels don't allow the local network either (menu: Kill Switch → Strict) |
 | `allow 192.168.50.0/24` / `disallow …` | a network that's always reachable outside the tunnel |
 | `resolver add 9.9.9.9` | a DNS server a full tunnel that's down may use to find its server again (with none, only LAN resolvers in standard mode) |
-| `verify` | what pf really enforces: `enforced`, `off`, `pf-disabled`, `anchor-not-evaluated`, `rules-missing` or `rules-modified` (the menu shows a warning for anything but enforced) |
+| `verify` | what pf really enforces: `enforced`, `off`, `pf-disabled`, `anchor-not-evaluated`, `rules-missing`, `rules-modified`, `incomplete` (existing connections couldn't be cut) or `overridden` (a rule pf checks before Apple's anchors, such as another firewall's `pass … quick`, could let traffic past). The menu shows a warning for anything but enforced |
 | `boot on` / `boot off` | enforce from startup, before anyone logs in (passwordless mode): until a protected tunnel connects, its networks (or, for a full tunnel, the internet) stay blocked |
 
 The rules keep no connection state, and loading them cuts existing connections to protected networks, so nothing opened earlier keeps flowing. The rules follow each tunnel's interface as it connects and disconnects, and in passwordless mode they're checked every minute, after wake and after network changes, and reloaded if pf was disabled or flushed. pf rules don't survive a restart: with the passwordless helper they're re-armed at launch.

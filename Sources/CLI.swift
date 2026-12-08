@@ -332,6 +332,7 @@ enum CLI {
         let tunnels = snap.map(\.0)
         let stateOf = Dictionary(snap.map { ($0.0.name, $0.1) }, uniquingKeysWith: { a, _ in a })
         let stats = HealthMonitor().sample(tunnels: tunnels).stats
+        let dnsErr = (try? String(contentsOfFile: GlobalDNS.errorFile, encoding: .utf8)).flatMap { $0.isEmpty ? nil : $0 }
         if json {
             let items: [[String: Any]] = tunnels.map { t in
                 let s = stats[t.name]
@@ -351,7 +352,7 @@ enum CLI {
                 }
                 return d
             }
-            return printJSON(["tunnels": items])
+            return printJSON(["tunnels": items, "dnsError": dnsErr ?? NSNull()])
         }
         for t in tunnels {
             var line = "\(label(stateOf[t.name] ?? .unknown))  \(t.name.padding(toLength: 16, withPad: " ", startingAt: 0))"
@@ -361,6 +362,7 @@ enum CLI {
             }
             print(line)
         }
+        if let e = dnsErr { print("⚠︎ DNS not as it should be: \(e) (run `wgtoggle dns repair`)") }
         return 0
     }
 

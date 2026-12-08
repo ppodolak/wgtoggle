@@ -59,6 +59,9 @@ extension AppDelegate {
                 mi.representedObject = name
                 menu.addItem(mi)
             }
+            if let e = try? String(contentsOfFile: GlobalDNS.errorFile, encoding: .utf8), !e.isEmpty {
+                menu.addItem(disabled("⚠︎ DNS not as it should be: \(e) (run `wgtoggle dns repair`)"))
+            }
             menu.addItem(.separator())
             menu.addItem(item("Connect All", #selector(allUp)))
             menu.addItem(item("Disconnect All", #selector(allDown)))

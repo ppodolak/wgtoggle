@@ -55,7 +55,7 @@ enum Helper {
       [[ $(( 0$(stat -f %Lp "$conf") & 022 )) == 0 ]] || { echo "$conf is group/world writable" >&2; exit 2; }
     }
     case "$cmd" in
-      version) echo 17 ;;
+      version) echo \#(currentVersion) ;;
       dns-reset)
         exec /usr/bin/lockf -k -t 120 \#(rootLock) "$H/wgtoggle-root" wgcore dns-repair --reset ;;
       dns-repair)
@@ -345,7 +345,7 @@ enum Helper {
     }
 
     /// Bump when the helper script changes; older installs get an "update" prompt.
-    static let currentVersion = 17
+    static let currentVersion = 18
 
     /// Set by the app: its main thread must never wait for sudo. The CLI leaves it off and simply waits.
     nonisolated(unsafe) static var uiMode = false

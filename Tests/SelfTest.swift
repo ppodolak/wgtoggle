@@ -303,6 +303,16 @@ do {
           "every pass rule is stateless (nothing it allowed outlives a policy change)")
     check(ksPrint(["dns:1.2.3.4;id"]).0 == 2 && ksPrint(["allow:10.0.0.0/99x"]).0 == 2, "resolvers and exceptions validated")
     check(ksPrint(["net:10.0.0.0/8@en0"]).0 == 2 && ksPrint(["full@lo0"]).0 == 2 && ksPrint(["allow:1.2.3.4;id"]).0 == 2, "only utun interfaces and real addresses are accepted")
+    let named = try! KillSwitch.tokens(for: [(tb, rb, nil)], servers: [], serverNames: [("udp", 1194, "vpn.example", ["198.51.100.7", "198.51.100.6"])])
+    check(named.first == "host:udp:1194:vpn.example=198.51.100.6,198.51.100.7" && !named.contains { $0.hasPrefix("srv:") },
+          "a server known by name carries its addresses (so startup can replace them) (\(named))")
+    let hostRules = ksPrint(["host:udp:1194:vpn.example=198.51.100.6,2001:db8::7"]).1
+    check(hostRules.contains("inet proto udp from any to 198.51.100.6 port 1194 no state") && hostRules.contains("inet6 proto udp from any to 2001:db8::7 port 1194"),
+          "known addresses of a named server are allowed")
+    check(ksPrint(["host:udp:1194:vpn.example=1.2.3.4;id"]).0 == 2 && ksPrint(["host:udp:1194:vpn.example="]).0 == 0, "named server addresses validated")
+    check(KillSwitch.script.contains("state=incomplete") && KillSwitch.script.contains("state=overridden")
+          && KillSwitch.parseEnforcement("state=incomplete") == .incomplete && KillSwitch.parseEnforcement("state=overridden") == .overridden,
+          "status reports incomplete enforcement and rules checked before ours")
     check(bashN(KillSwitch.script) && KillSwitch.command(["net:10.40.0.0/16"]).contains("'net:10.40.0.0/16'"), "kill switch script parses, tokens quoted")
     let bad = Process(); bad.executableURL = URL(fileURLWithPath: "/bin/bash"); bad.arguments = ["-c", KillSwitch.script, "ks", "net:10.0.0.0/8;rm"]
     bad.standardError = FileHandle.nullDevice; bad.standardOutput = FileHandle.nullDevice; try! bad.run(); bad.waitUntilExit()
@@ -503,8 +513,9 @@ do {
     chmod(fake, 0o755)
     let (oldDir, oldTool) = (GlobalDNS.dir, GlobalDNS.networksetup)
     let oldList = GlobalDNS.listServices
-    GlobalDNS.dir = base + "/db"; GlobalDNS.networksetup = fake
-    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi")] }
+    let oldErr = GlobalDNS.errorFile
+    GlobalDNS.dir = base + "/db"; GlobalDNS.networksetup = fake; GlobalDNS.errorFile = base + "/dns.error"
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi", true)] }
     try! "9.9.9.9\n".write(toFile: base + "/svc/dns", atomically: true, encoding: .utf8)
     try! "home.test\n".write(toFile: base + "/svc/search", atomically: true, encoding: .utf8)
     check(GlobalDNS.set("Wi-Fi", .init(servers: ["10.0.0.53"], search: ["corp"])) && GlobalDNS.current("Wi-Fi") == .init(servers: ["10.0.0.53"], search: ["corp"]),
@@ -527,12 +538,12 @@ do {
     GlobalDNS.listServices = { nil }
     var stKeep = GlobalDNS.Store(original: ["SVC-1": .init(servers: ["9.9.9.9"], search: ["home.test"])], owners: [])
     check((try? GlobalDNS.settle(&stKeep)) == nil && stKeep.original["SVC-1"] != nil, "a failed service listing keeps the backup")
-    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi Renamed")] }
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi Renamed", true)] }
     try? FileManager.default.removeItem(atPath: GlobalDNS.path)
     _ = GlobalDNS.set("Wi-Fi", .init(servers: ["10.1.1.1"], search: ["x"]))
     var st2 = GlobalDNS.Store(original: ["SVC-1": .init(servers: ["9.9.9.9"], search: ["home.test"])], owners: [])
     check((try? GlobalDNS.settle(&st2)) != nil && GlobalDNS.current("Wi-Fi")?.servers == ["9.9.9.9"], "restore follows the service ID after a rename")
-    check(GlobalDNS.name(for: "Wi-Fi", in: [("SVC-1", "Wi-Fi")]) == "Wi-Fi", "stores keyed by name (1.19) still map")
+    check(GlobalDNS.name(for: "Wi-Fi", in: [("SVC-1", "Wi-Fi", true)]) == "Wi-Fi", "stores keyed by name (1.19) still map")
     try! FileManager.default.createDirectory(atPath: GlobalDNS.dir, withIntermediateDirectories: true)
     FileManager.default.createFile(atPath: GlobalDNS.path, contents: Data("{}".utf8), attributes: [.posixPermissions: 0])
     if geteuid() != 0, case .damaged = GlobalDNS.load() { check(true, "an unreadable backup counts as damaged, not missing") }
@@ -542,21 +553,33 @@ do {
     FileManager.default.createFile(atPath: base + "/FAIL", contents: nil)
     var st3 = GlobalDNS.Store(original: ["SVC-1": .init(servers: ["9.9.9.9"], search: ["home.test"])],
                               owners: [.init(name: "x", iface: "utun99", servers: ["1.1.1.1"], search: [])])
-    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi")] }
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi", true)] }
     let oldLive = GlobalDNS.isLive
     GlobalDNS.isLive = { _ in true }
     check((try? GlobalDNS.settle(&st3)) == nil, "a tunnel's DNS that can't be applied fails (so the connect is undone)")
     try? FileManager.default.removeItem(atPath: base + "/FAIL")
     // a service whose settings can't be read stops the change (no service may keep outside DNS)
-    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi"), ("SVC-2", "Broken")] }
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi", true), ("SVC-2", "Broken", true)] }
     try? FileManager.default.removeItem(atPath: GlobalDNS.path)
     check((try? GlobalDNS.take(name: "x", iface: "utun99", servers: ["1.1.1.1"], search: [])) == nil
           && GlobalDNS.current("Wi-Fi")?.servers != ["1.1.1.1"], "an unreadable service blocks the DNS change everywhere")
-    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi")] }
+    check(FileManager.default.fileExists(atPath: GlobalDNS.errorFile), "a DNS change that failed is left for the app to show")
+    // a service disabled while connected: not given the tunnel's DNS, but its backup is kept and restored
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi", true)] }
+    try? FileManager.default.removeItem(atPath: GlobalDNS.path)
+    _ = GlobalDNS.set("Wi-Fi", .init(servers: ["9.9.9.9"], search: ["home.test"]))
+    _ = try? GlobalDNS.take(name: "x", iface: "utun99", servers: ["1.1.1.1"], search: [])
+    check(!FileManager.default.fileExists(atPath: GlobalDNS.errorFile), "a DNS change that worked clears the error")
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi", false)] }
+    GlobalDNS.isLive = { _ in false }
+    _ = try? GlobalDNS.release(name: "x")
+    check(GlobalDNS.current("Wi-Fi")?.servers == ["9.9.9.9"] && !FileManager.default.fileExists(atPath: GlobalDNS.path),
+          "a disabled service is restored, not treated as deleted")
+    GlobalDNS.listServices = { [("SVC-1", "Wi-Fi", true)] }
     GlobalDNS.isLive = oldLive
     try? FileManager.default.removeItem(atPath: base + "/FAIL")
     GlobalDNS.listServices = oldList
-    GlobalDNS.dir = oldDir; GlobalDNS.networksetup = oldTool
+    GlobalDNS.dir = oldDir; GlobalDNS.networksetup = oldTool; GlobalDNS.errorFile = oldErr
     try? FileManager.default.removeItem(atPath: base)
 }
 

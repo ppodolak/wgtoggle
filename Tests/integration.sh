@@ -212,6 +212,13 @@ echo "block drop out quick inet from any to 192.0.2.77" | sudo pfctl -q -a com.a
 if "$W" killswitch verify > /dev/null 2>&1; then fail "tampered rules passed verification"; fi
 "$W" killswitch apply > /dev/null
 "$W" killswitch verify > /dev/null || fail "reloaded rules don't verify"
+# another firewall's "pass … quick" checked before Apple's anchors would win over ours: reported, not hidden
+{ echo "pass out quick inet proto udp from any to 192.0.2.250 port 9 no state"; cat /etc/pf.conf; } | sudo pfctl -q -f - 2>/dev/null
+out=$("$W" killswitch verify 2>&1) && fail "a rule ahead of ours passed verification"
+grep -q "bypassed" <<< "$out" || fail "override not reported: $out"
+sudo pfctl -q -f /etc/pf.conf 2>/dev/null
+"$W" killswitch apply > /dev/null
+"$W" killswitch verify > /dev/null || fail "rules don't verify after the other rule is gone"
 reachable() { for i in 1 2 3; do curl -sm10 -o /dev/null "$1" && return 0; sleep 2; done; return 1; }   # runner networks hiccup
 reachable https://example.com || fail "kill switch blocked unrelated internet"
 rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
@@ -308,6 +315,8 @@ rm -f "$CONF_DIR/fullt.conf"
 "$W" killswitch disable
 curl -sm8 -o /dev/null https://1.1.1.1 || fail "still blocked after turning the kill switch off"
 grep -q "not active" <<< "$("$W" killswitch status)" || fail "kill switch still reported active"
+[ -z "$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)" ] || fail "rules left in the anchor after turning off"
+[ ! -e /var/run/wgtoggle-killswitch ] || fail "state left after turning off"
 rm -f "$CONF_DIR/ks.conf"
 
 echo "== passwordless helper: real install"
@@ -337,7 +346,7 @@ plutil -lint /Library/LaunchDaemons/com.wgtoggle.killswitch.plist > /dev/null ||
 sudo grep -qx "net:10.99.1.0/24" /var/db/wgtoggle-killswitch.boot || fail "boot policy missing ci's network: $(sudo cat /var/db/wgtoggle-killswitch.boot)"
 ! sudo grep -q "@utun" /var/db/wgtoggle-killswitch.boot || fail "boot policy names interfaces (at startup every tunnel is down)"
 # a server known only by name: the startup run resolves it again (its address may have changed)
-echo "host:udp:51860:localhost" | sudo tee -a /var/db/wgtoggle-killswitch.boot > /dev/null
+echo "host:udp:51860:localhost=192.0.2.201" | sudo tee -a /var/db/wgtoggle-killswitch.boot > /dev/null
 # once WGToggle loaded its own policy after startup, a startup run (e.g. on a DNS change) leaves it alone
 sudo /usr/bin/lockf -k -t 30 /var/run/wgtoggle-root.lock /bin/bash /Library/PrivilegedHelperTools/wgtoggle/killswitch.sh --boot | grep -q "leaving it" || fail "boot run overrode the app's policy"
 # simulate a fresh start: no runtime state, empty anchor
@@ -347,6 +356,7 @@ sudo /usr/bin/lockf -k -t 30 /var/run/wgtoggle-root.lock /bin/bash /Library/Priv
 rules=$(sudo pfctl -a com.apple/wgtoggle -s rules 2>/dev/null)
 grep -q "block return out quick inet from any to 10.99.1.0/24" <<< "$rules" || fail "boot run didn't load the rules"
 grep -q "to 127.0.0.1 port = 51860" <<< "$rules" || fail "boot run didn't resolve the server known by name: $rules"
+! grep -q "192.0.2.201" <<< "$rules" || fail "boot run kept the server's old address next to the new one: $rules"
 grep -q "/usr/bin/lockf" /Library/LaunchDaemons/com.wgtoggle.killswitch.plist || fail "boot run doesn't take the root lock"
 "$W" killswitch boot off
 [ ! -f /Library/LaunchDaemons/com.wgtoggle.killswitch.plist ] || fail "boot LaunchDaemon left behind"

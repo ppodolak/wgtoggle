@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Security
+- Global DNS: services are listed whether enabled or not. A service switched off while connected keeps its backup and is restored; only a service that no longer exists is dropped. Only enabled services get the tunnel's DNS.
+- Global DNS: a failure to reapply DNS after a network change is no longer silent. The menu and `wgtoggle status` show it until a later change or `wgtoggle dns repair` succeeds.
+- Kill switch: rules only count as enforced once existing connections were cut too; until then the status is `incomplete` and the app reloads them.
+- Kill switch: turning off checks the anchor is empty and pf's reference is released; if not, it reports an error and keeps its state so a retry works.
+- Kill switch: a server known by name carries the addresses it had when the rules were loaded. At startup they're replaced by fresh ones when the name resolves, so old addresses no longer stay open next to new ones.
+- Kill switch status reports `overridden` when pf checks another `pass … quick` rule or anchor before Apple's anchors.
+
+### Changed
+- Passwordless helper v18 (the app still works with v17).
+
+### Tests
+- Mixed run: each WireGuard tunnel needs a status record, a handshake from the last 3 minutes and growing received bytes; CPU use has a limit (`MIXED_MAX_CPU`, default 10% of one core), and a running WGToggle app is measured too.
+- Kill switch on real pf: a rule ahead of Apple's anchors is reported; turning off leaves an empty anchor; startup drops a server's old address.
+
 ## 1.21.0 - 2026-11-29
 
 ### Security

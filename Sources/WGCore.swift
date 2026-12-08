@@ -741,26 +741,28 @@ enum GlobalDNS {
               rename(tmp, path) == 0 else { throw wgErr("can't write \(path)") }
     }
 
-    /// Enabled network services as (stable ID, current name), from SystemConfiguration (tests replace it).
-    /// nil when they can't be listed: then nothing is changed and no backup is touched (a failed listing must
-    /// never look like "every service was deleted").
-    nonisolated(unsafe) static var listServices: () -> [(id: String, name: String)]? = {
+    typealias Service = (id: String, name: String, enabled: Bool)
+
+    /// Every network service, enabled or not, as (stable ID, current name, enabled), from SystemConfiguration
+    /// (tests replace it). Only enabled ones get a tunnel's DNS; restoring covers disabled ones too (a service
+    /// switched off while connected still holds the tunnel's DNS). Only a service that isn't listed at all was
+    /// deleted. nil when they can't be listed: then nothing is changed and no backup is touched.
+    nonisolated(unsafe) static var listServices: () -> [Service]? = {
         guard let prefs = SCPreferencesCreate(nil, "WGToggle" as CFString, nil),
               let all = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService], !all.isEmpty else { return nil }
         return all.compactMap { s in
-            guard SCNetworkServiceGetEnabled(s), let id = SCNetworkServiceGetServiceID(s) as String?,
-                  let n = SCNetworkServiceGetName(s) as String? else { return nil }
-            return (id, n)
+            guard let id = SCNetworkServiceGetServiceID(s) as String?, let n = SCNetworkServiceGetName(s) as String? else { return nil }
+            return (id, n, SCNetworkServiceGetEnabled(s))
         }
     }
 
-    static func services() throws -> [(id: String, name: String)] {
+    static func services() throws -> [Service] {
         guard let s = listServices() else { throw wgErr("macOS didn't list the network services; DNS settings and their backup were left as they are") }
         return s
     }
 
     /// Current name of a saved service: by ID, or (stores from 1.18/1.19) by name.
-    static func name(for key: String, in svcs: [(id: String, name: String)]) -> String? {
+    static func name(for key: String, in svcs: [Service]) -> String? {
         svcs.first { $0.id == key }?.name ?? svcs.first { $0.name == key }?.name
     }
 
@@ -793,7 +795,17 @@ enum GlobalDNS {
 
     /// Applies the newest live owner to every backed-up service, or restores the originals when none is left.
     /// Throws if a restore didn't take (the backup is kept for the next attempt).
+    /// The outcome is also left in `errorFile` (0644) for the app: present = DNS isn't as it should be.
     static func settle(_ st: inout Store) throws {
+        do { try settleOnce(&st); try? FileManager.default.removeItem(atPath: errorFile) } catch {
+            FileManager.default.createFile(atPath: errorFile, contents: Data(error.localizedDescription.utf8), attributes: [.posixPermissions: 0o644])
+            throw error
+        }
+    }
+
+    nonisolated(unsafe) static var errorFile = WGCore.runDir + "/globaldns.error"   // tests use a temp folder
+
+    private static func settleOnce(_ st: inout Store) throws {
         st.owners.removeAll { !live($0) }
         let svcs = try services()
         guard let top = st.owners.last else {
@@ -812,15 +824,15 @@ enum GlobalDNS {
         try backUpNewServices(&st, svcs)
         try save(st)
         // every enabled service gets the tunnel's DNS, or the connect fails (no service may keep other DNS servers)
-        let failed = svcs.filter { !set($0.name, Saved(servers: top.servers, search: top.search)) }.map(\.name).sorted()
+        let failed = svcs.filter { $0.enabled && !set($0.name, Saved(servers: top.servers, search: top.search)) }.map(\.name).sorted()
         if !failed.isEmpty { throw wgErr("couldn't set the tunnel's DNS for \(failed.joined(separator: ", "))") }
     }
 
     /// Services seen for the first time get their settings saved. One whose settings can't be read stops the
     /// change: every service must have a backup before any is changed.
-    static func backUpNewServices(_ st: inout Store, _ svcs: [(id: String, name: String)]) throws {
+    static func backUpNewServices(_ st: inout Store, _ svcs: [Service]) throws {
         var unreadable: [String] = []
-        for svc in svcs where st.original[svc.id] == nil && st.original[svc.name] == nil {
+        for svc in svcs where svc.enabled && st.original[svc.id] == nil && st.original[svc.name] == nil {
             if var c = current(svc.name) { c.name = svc.name; st.original[svc.id] = c } else { unreadable.append(svc.name) }
         }
         if !unreadable.isEmpty { throw wgErr("can't read the DNS settings of \(unreadable.joined(separator: ", ")), so no DNS was changed") }
@@ -833,6 +845,7 @@ enum GlobalDNS {
         case .missing: st = Store()
         case .ok(let s): st = s
         }
+        try FileManager.default.createDirectory(atPath: WGCore.runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         try backUpNewServices(&st, try services())
         guard !st.original.isEmpty else { throw wgErr("no network service to set DNS on") }
         try save(st)   // originals are on disk before anything changes
@@ -847,7 +860,12 @@ enum GlobalDNS {
         try settle(&st)
     }
 
-    static func reapply() { if case .ok(var st) = load() { try? settle(&st) } }
+    /// After a network change. A failure is logged and left in `errorFile` (the app shows it) until a later
+    /// settle succeeds.
+    static func reapply() {
+        guard case .ok(var st) = load() else { return }
+        do { try settle(&st) } catch { FileHandle.standardError.write(Data("global DNS: \(error.localizedDescription)\n".utf8)) }
+    }
 
     /// After a crash or reboot: drop owners that aren't running and restore when none is left.
     static func repair(reset: Bool = false) -> String {
@@ -855,7 +873,7 @@ enum GlobalDNS {
         case .missing: return "global DNS: nothing to repair"
         case .damaged:
             guard reset else { return "global DNS: " + damagedMessage }
-            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.removeItem(atPath: path); try? FileManager.default.removeItem(atPath: errorFile)
             return "global DNS: damaged backup removed (DNS settings left as they are)"
         case .ok(var st):
             let before = st.owners.count

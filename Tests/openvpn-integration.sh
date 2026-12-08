@@ -150,22 +150,31 @@ if [ -n "${MIXED_MINUTES:-}" ]; then
   printf '[Interface]\nPrivateKey = %s\nListenPort = 51922\nAddress = 10.85.2.1/32\n\n[Peer]\nPublicKey = %s\nEndpoint = 127.0.0.1:51921\nAllowedIPs = 10.85.3.0/24\nPersistentKeepalive = 1\n' "$KB" "$PA" > "$WGD/mixb.conf"
   chmod 600 "$WGD"/mix?.conf
   "$W" up ovpn-cert; "$W" up mixa mixb
-  pids() { echo "$(sudo cat /var/run/wgtoggle-ovpn/ovpn-cert.pid) $(pgrep -x wireguard-go | tr '\n' ' ')"; }
-  rss() { ps -o rss= -p "$(pids | tr ' ' ',' | sed 's/,$//')" | awk '{s+=$1} END {print s}'; }
-  cpu() { ps -o time= -p "$(pids | tr ' ' ',' | sed 's/,$//')" | awk -F'[:.]' '{s+=$1*60+$2} END {print s}'; }
+  # the tunnel daemons, plus the WGToggle app when it's running (a self-hosted run with the app open)
+  pids() { echo "$(sudo cat /var/run/wgtoggle-ovpn/ovpn-cert.pid) $(pgrep -x wireguard-go | tr '\n' ' ') $(pgrep -x WGToggle | tr '\n' ' ')"; }
+  rss() { ps -o rss= -p "$(pids | xargs | tr ' ' ',')" | awk '{s+=$1} END {print s}'; }
+  cpu() { ps -o time= -p "$(pids | xargs | tr ' ' ',')" | awk -F'[:.]' '{s+=$1*60+$2} END {print s}'; }
   rx() { "$W" status --json | python3 -c "import json,sys; print(sum(t.get('rxBytes',0) for t in json.load(sys.stdin)['tunnels'] if t['name']=='$1'))"; }
+  # each WireGuard tunnel: a status record with a real, recent handshake, and received bytes still growing
+  wgrx() { awk -v n="$1" -v now="$(date +%s)" '$1 == n { if ($3 > 0 && now - $3 <= 180) { print $4; found=1 } } END { if (!found) print "none" }' <<< "$2"; }
   RSS0=$(rss); CPU0=$(cpu); RSSMAX=$RSS0; OV0=$(rx ovpn-cert); START=$(date +%s); END=$(( START + MIXED_MINUTES * 60 ))
+  RXA=0; RXB=0
   while [ "$(date +%s)" -lt "$END" ]; do
     sleep 30
     for n in ovpn-cert mixa mixb; do [[ "$(state $n)" == up ]] || fail "$n dropped during the mixed run"; done
     st=$(sudo "$APP/Contents/MacOS/WGToggle" wgcore status)
-    awk -v now="$(date +%s)" '$1 ~ /^mix/ && now-$3 > 180 {bad=1} END {exit bad}' <<< "$st" || fail "a WireGuard handshake is older than 3 minutes: $st"
+    a=$(wgrx mixa "$st"); b=$(wgrx mixb "$st")
+    [[ "$a" != none && "$b" != none ]] || fail "a WireGuard tunnel has no record or no handshake in the last 3 minutes: $st"
+    [[ "$a" -gt "$RXA" && "$b" -gt "$RXB" ]] || fail "a WireGuard tunnel received nothing since the last check (mixa $RXA -> $a, mixb $RXB -> $b)"
+    RXA=$a; RXB=$b
     r=$(rss); [ "$r" -gt "$RSSMAX" ] && RSSMAX=$r
   done
   OV1=$(rx ovpn-cert); RSS1=$(rss); CPU1=$(cpu); SECS=$(( $(date +%s) - START ))
   [ "$OV1" -gt "$OV0" ] || fail "no OpenVPN traffic during the mixed run"
   echo "mixed run: ${SECS}s, OpenVPN received $((OV1 - OV0)) bytes; tunnel processes: memory ${RSS0} KB -> ${RSS1} KB (max ${RSSMAX} KB), CPU $((CPU1 - CPU0)) s"
   [ "$RSS1" -le $(( RSS0 * 2 + 20480 )) ] || fail "tunnel processes' memory grew from ${RSS0} KB to ${RSS1} KB"
+  # CPU: at most MIXED_MAX_CPU percent of one core on average (idle tunnels with 1 s keepalives use far less)
+  [ $(( (CPU1 - CPU0) * 100 )) -le $(( SECS * ${MIXED_MAX_CPU:-10} )) ] || fail "tunnel processes used $((CPU1 - CPU0)) s CPU in ${SECS} s (limit ${MIXED_MAX_CPU:-10}%)"
   "$W" down mixa mixb ovpn-cert
   rm -f "$WGD"/mix?.conf
 fi
