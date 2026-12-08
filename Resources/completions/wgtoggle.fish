@@ -6,4 +6,4 @@ complete -c wgtoggle -n "__fish_seen_subcommand_from profile" -a "(wgtoggle list
 complete -c wgtoggle -n "__fish_seen_subcommand_from status routes" -l json
 complete -c wgtoggle -n "__fish_seen_subcommand_from hop traffic killswitch" -a "(wgtoggle list --names 2>/dev/null)"
 complete -c wgtoggle -n "__fish_seen_subcommand_from keys" -a "status on off"
-complete -c wgtoggle -n "__fish_seen_subcommand_from wifi" -a "status set other clear"
+complete -c wgtoggle -n "__fish_seen_subcommand_from wifi" -a "status set other ethernet clear"

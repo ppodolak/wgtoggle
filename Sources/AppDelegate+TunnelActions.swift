@@ -239,6 +239,8 @@ extension AppDelegate {
         let wasSatisfied = LockedBox<Bool>()
         monitor.pathUpdateHandler = { path in
             let ok = path.status == .satisfied
+            // any connected Ethernet counts (not just the primary path: a full tunnel makes utun primary)
+            WiFiProfiles.wired.set(ok && path.availableInterfaces.contains { $0.type == .wiredEthernet })
             if ok && wasSatisfied.get() == false {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { MainActor.assumeIsolated { self.autoConnect(reason: "network change") } }
             }
@@ -267,13 +269,15 @@ extension AppDelegate {
             guard let self else { return }
             let tunnels = listTunnels(), members = Set(Profiles.all[profile] ?? [])
             guard Set(tunnels.filter(\.isUp).map(\.name)) != members else { return }
+            let net = network.map { $0 == WiFiProfiles.ethernet ? "Ethernet" : "Wi-Fi “\($0)”" }
+            let what = profile == WiFiProfiles.disconnect ? "all tunnels off" : "profile \(profile)"
             if Helper.isInstalled && self.busy == nil {
-                Log.info("Wi-Fi \(network ?? "(none)"): switching to profile \(profile)")
+                Log.info("\(net ?? "no network"): switching to \(what)")
                 self.switchToProfile(profile)
-                Notify.post(title: "Profile \(profile)", body: "Switched for \(network.map { "Wi-Fi “\($0)”" } ?? "this network").")
+                Notify.post(title: what.prefix(1).uppercased() + what.dropFirst(), body: "Switched for \(net ?? "this network").")
             } else {
-                Notify.post(title: "\(network.map { "Wi-Fi “\($0)”" } ?? "This network") uses profile \(profile)",
-                            body: "Choose it in Profiles (switching on its own needs passwordless mode).")
+                Notify.post(title: "\(net ?? "This network") wants \(what)",
+                            body: "Switch in Profiles (switching on its own needs passwordless mode).")
             }
         }
         WiFiWatcher.shared.start()
@@ -286,7 +290,7 @@ extension AppDelegate {
         var r = WiFiProfiles.rules
         if r[pair[0]] == pair[1] { r[pair[0]] = nil } else { r[pair[0]] = pair[1] }
         WiFiProfiles.rules = r
-        Log.info("Wi-Fi profiles: \(pair[0] == WiFiProfiles.other ? "other networks" : pair[0]) → \(r[pair[0]] ?? "none")")
+        Log.info("network profiles: \(WiFiProfiles.label(network: pair[0])) → \(r[pair[0]].map { WiFiProfiles.label(profile: $0) } ?? "no rule")")
         WiFiWatcher.shared.start()
         WiFiWatcher.shared.apply(reason: "rule changed", force: true)
     }
@@ -316,7 +320,7 @@ extension AppDelegate {
     }
 
     func switchToProfile(_ name: String) {
-        guard let members = Profiles.all[name] else { return }
+        guard let members = name == WiFiProfiles.disconnect ? [] : Profiles.all[name] else { return }
         let tunnels = listTunnels()
         let down = tunnels.filter { $0.isUp && !members.contains($0.name) }
         let up = tunnels.filter { !$0.isUp && members.contains($0.name) }

@@ -18,7 +18,9 @@ enum CLI {
           dns                   active split-DNS resolvers (/etc/resolver)
           dns repair [--reset]  clean up resolvers and global DNS left by crashed tunnels or a reboot
                                 (--reset: drop a damaged global-DNS backup after checking your DNS settings)
-          import FILE [NAME]    add a WireGuard .conf or OpenVPN .ovpn (referenced files are inlined)
+          import FILE [NAME]    add a WireGuard .conf or OpenVPN .ovpn (referenced files are inlined); also a
+                                Tunnelblick .tblk, a Viscosity export, a zip or a folder of configs
+          import --from-apps    import what Tunnelblick and Viscosity have
           hop NAME [VIA|--clear]  multi-hop: connect NAME through VIA
           keys [on|off]         keep private keys in the Keychain instead of the config files
           killswitch [on|off NAME…]  block a tunnel's networks while it's down (status, apply, disable)
@@ -146,21 +148,23 @@ enum CLI {
             }
             return 0
         case "wifi":
-            // wifi [status] | set NETWORK PROFILE | other PROFILE | clear NETWORK|--other
+            // wifi [status] | set NETWORK PROFILE | other PROFILE | ethernet PROFILE | clear NETWORK|--other|--ethernet
+            // (PROFILE "-" = disconnect all)
             var r = WiFiProfiles.rules
             switch rest.first ?? "status" {
             case "status":
                 if r.isEmpty { print("no Wi-Fi rules") }
-                for (k, v) in r.sorted(by: { $0.key < $1.key }) { print("\(k == WiFiProfiles.other ? "other networks" : "“\(k)”") → \(v)") }
+                for (k, v) in r.sorted(by: { $0.key < $1.key }) { print("\(WiFiProfiles.label(network: k)) → \(WiFiProfiles.label(profile: v))") }
                 return 0
-            case "set" where rest.count == 3, "other" where rest.count == 2:
-                let net = rest[0] == "set" ? rest[1] : WiFiProfiles.other, p = rest[0] == "set" ? rest[2] : rest[1]
-                guard Profiles.all[p] != nil else { fputs("wgtoggle wifi: no profile named \(p)\n", stderr); return 2 }
+            case "set" where rest.count == 3, "other" where rest.count == 2, "ethernet" where rest.count == 2:
+                let net = rest[0] == "set" ? rest[1] : rest[0] == "other" ? WiFiProfiles.other : WiFiProfiles.ethernet
+                let p = rest[0] == "set" ? rest[2] : rest[1]
+                guard p == WiFiProfiles.disconnect || Profiles.all[p] != nil else { fputs("wgtoggle wifi: no profile named \(p)\n", stderr); return 2 }
                 r[net] = p; WiFiProfiles.rules = r
-                print("\(net == WiFiProfiles.other ? "other networks" : "“\(net)”") → \(p) (the app switches when you join it)")
+                print("\(WiFiProfiles.label(network: net)) → \(WiFiProfiles.label(profile: p)) (the app switches when you join it)")
                 return 0
             case "clear" where rest.count == 2:
-                r[rest[1] == "--other" ? WiFiProfiles.other : rest[1]] = nil; WiFiProfiles.rules = r
+                r[rest[1] == "--other" ? WiFiProfiles.other : rest[1] == "--ethernet" ? WiFiProfiles.ethernet : rest[1]] = nil; WiFiProfiles.rules = r
                 return 0
             default:
                 fputs("usage: wgtoggle wifi [status] | set NETWORK PROFILE | other PROFILE | clear NETWORK|--other\n", stderr); return 2
@@ -409,6 +413,24 @@ enum CLI {
     static func importConfig(_ args: [String]) -> Int32 {
         let replace = args.contains("--replace")
         let plain = args.filter { $0 != "--replace" }
+        // other apps' configs (--from-apps), or a zip, .tblk or folder: each config found, under its own name
+        var found: [Migrate.Found]? = nil
+        var unpacked: String? = nil
+        defer { if let unpacked { try? FileManager.default.removeItem(atPath: unpacked) } }
+        if plain.first == "--from-apps" {
+            found = Migrate.scan()
+            if found!.isEmpty { print("no Tunnelblick or Viscosity configs found (the WireGuard app: Export Tunnels to Zip File, then import the zip)") }
+        } else if let f = plain.first, Migrate.expand(f) != nil || ["tblk", "visc"].contains(URL(fileURLWithPath: f).pathExtension.lowercased())
+                    || (try? FileManager.default.attributesOfItem(atPath: f)[.type] as? FileAttributeType) == .typeDirectory {
+            unpacked = Migrate.expand(f)
+            found = Migrate.configs(at: unpacked ?? f)
+            if found!.isEmpty { fputs("wgtoggle import: no WireGuard or OpenVPN config in \(f)\n", stderr); return 1 }
+        }
+        if let found {
+            var rc: Int32 = 0
+            for c in found { rc = max(rc, importConfig([c.config, found.count == 1 && plain.count > 1 ? plain[1] : c.name] + (replace ? ["--replace"] : []))) }
+            return rc
+        }
         guard let file = plain.first, let data = FileManager.default.contents(atPath: file), data.count < 256_000 else {
             fputs("wgtoggle import: FILE missing or too big\n", stderr); return 2
         }

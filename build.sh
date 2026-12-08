@@ -62,7 +62,14 @@ swift Resources/make-icon.swift build/AppIcon.iconset
 iconutil -c icns build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
 rm -rf build/AppIcon.iconset
 
-codesign --force --deep --sign - "$APP"
+# SIGN_IDENTITY="Developer ID Application: …" signs for distribution (hardened runtime, as notarization needs);
+# without it the app is signed ad hoc
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --entitlements Resources/WGToggle.entitlements --sign "$SIGN_IDENTITY" "$APP"
+  codesign --verify --strict "$APP"
+else
+  codesign --force --deep --sign - "$APP"
+fi
 
 # DMG with drag-to-Applications layout
 STAGE=build/dmg
@@ -72,5 +79,15 @@ cp README.md "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname WGToggle -srcfolder "$STAGE" -ov -format UDZO build/WGToggle.dmg >/dev/null
 rm -rf "$STAGE"
+
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" build/WGToggle.dmg
+  # NOTARY_APPLE_ID, NOTARY_TEAM_ID, NOTARY_PASSWORD (an app-specific password): notarize and staple
+  if [ -n "${NOTARY_APPLE_ID:-}" ]; then
+    xcrun notarytool submit build/WGToggle.dmg --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD" --wait
+    xcrun stapler staple build/WGToggle.dmg
+    spctl --assess --type open --context context:primary-signature -v build/WGToggle.dmg
+  fi
+fi
 
 echo "Built: $(pwd)/build/WGToggle.dmg"

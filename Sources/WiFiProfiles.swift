@@ -12,6 +12,14 @@ import Foundation
 enum WiFiProfiles {
     static let key = "wifiProfiles"
     static let other = "*"   // rule key for networks without their own rule
+    static let ethernet = "*ethernet"   // rule key for a wired network (wins over Wi-Fi: macOS prefers wired too)
+    static let disconnect = "-"   // rule value: every tunnel down (e.g. on a trusted home network)
+
+    /// Set from the app's path monitor: a wired Ethernet interface is connected.
+    static let wired = LockedBox<Bool>()
+
+    static func label(network n: String) -> String { n == other ? "other networks" : n == ethernet ? "Ethernet" : "“\(n)”" }
+    static func label(profile p: String) -> String { p == disconnect ? "disconnect all" : p }
 
     /// Wi-Fi name → profile name.
     static var rules: [String: String] {
@@ -19,10 +27,11 @@ enum WiFiProfiles {
         set { UserDefaults.standard.set(newValue, forKey: key) }
     }
 
-    /// The profile for a network (pure, tested): its own rule, else the "other networks" rule.
-    static func profile(for ssid: String?, rules: [String: String], profiles: Set<String>) -> String? {
-        let p = ssid.flatMap { rules[$0] } ?? rules[other]
-        return p.flatMap { profiles.contains($0) ? $0 : nil }
+    /// The profile for a network (pure, tested): the Ethernet rule when wired, else the Wi-Fi network's own
+    /// rule, else the "other networks" rule. `disconnect` means every tunnel down.
+    static func profile(for ssid: String?, wired: Bool = false, rules: [String: String], profiles: Set<String>) -> String? {
+        let p = (wired ? rules[ethernet] : nil) ?? ssid.flatMap { rules[$0] } ?? rules[other]
+        return p.flatMap { $0 == disconnect || profiles.contains($0) ? $0 : nil }
     }
 
     /// Current Wi-Fi name, nil when not on Wi-Fi or without Location access.
@@ -70,15 +79,17 @@ final class WiFiWatcher: NSObject, CLLocationManagerDelegate, CWEventDelegate {
     func apply(reason: String, force: Bool = false) {
         let rules = WiFiProfiles.rules
         guard !rules.isEmpty else { return }
-        let ssid = WiFiProfiles.currentSSID()
-        if ssid == nil && CWWiFiClient.shared().interface()?.powerOn() == true && !WiFiProfiles.hasLocationAccess {
+        let ssid = WiFiProfiles.currentSSID(), wired = WiFiProfiles.wired.get() ?? false
+        if !(wired && rules[WiFiProfiles.ethernet] != nil),
+           ssid == nil && CWWiFiClient.shared().interface()?.powerOn() == true && !WiFiProfiles.hasLocationAccess {
             Log.warn("Wi-Fi profiles: no Location access, so macOS doesn't tell WGToggle the Wi-Fi name")
             return
         }
-        if !force, let last = lastNetwork, last == ssid { return }
-        lastNetwork = .some(ssid)
-        guard let p = WiFiProfiles.profile(for: ssid, rules: rules, profiles: Set(Profiles.all.keys)) else { return }
-        Log.info("Wi-Fi profiles (\(reason)): \(ssid ?? "no Wi-Fi") → \(p)")
-        onSwitch?(p, ssid)
+        let net = wired && rules[WiFiProfiles.ethernet] != nil ? WiFiProfiles.ethernet : ssid
+        if !force, let last = lastNetwork, last == net { return }
+        lastNetwork = .some(net)
+        guard let p = WiFiProfiles.profile(for: ssid, wired: wired, rules: rules, profiles: Set(Profiles.all.keys)) else { return }
+        Log.info("network profiles (\(reason)): \(net.map { WiFiProfiles.label(network: $0) } ?? "no Wi-Fi") → \(WiFiProfiles.label(profile: p))")
+        onSwitch?(p, net)
     }
 }

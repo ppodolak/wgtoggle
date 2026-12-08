@@ -303,3 +303,39 @@ enum LinkAction: Equatable, CustomStringConvertible {
         }
     }
 }
+
+// MARK: - Live check in the config editor
+
+enum ConfigCheck {
+    /// What the editor shows under the text as you type: ok, or the first problem (with its line for WireGuard),
+    /// plus the interface's public key when there is one (the server side needs it).
+    static func summary(_ text: String) -> (ok: Bool, message: String) {
+        if OpenVPN.isConfig(text) {
+            let p = OpenVPN.policy(text)
+            if let r = p.refused.first { return (false, "Not allowed: \(r)") }
+            return (true, p.scripts.isEmpty ? "✓ OpenVPN config looks fine" : "OpenVPN: \(p.scripts.count) line(s) need your approval when saved")
+        }
+        guard text.lowercased().contains("[interface]") else { return (false, "Not a WireGuard ([Interface] …) or OpenVPN (remote …) config") }
+        do {
+            let c = try WGConfig.parse(text)
+            if c.peers.isEmpty { return (false, "No [Peer] section") }
+            if c.privateKey.isEmpty && !text.contains(KeyVault.wgMarker) { return (false, "No PrivateKey (New Key Pair adds one)") }
+            if let pub = WGKeys.publicKey(c.privateKey) { return (true, "✓ Valid. Public key: \(pub)") }
+            return (true, "✓ Valid (private key in the Keychain)")
+        } catch { return (false, error.localizedDescription) }
+    }
+
+    /// The text with its PrivateKey replaced by (or, if missing, given) a new one; nil for OpenVPN configs.
+    static func withNewKey(_ text: String, key: String = WGKeys.generate()) -> String? {
+        guard !OpenVPN.isConfig(text) else { return nil }
+        var lines = text.components(separatedBy: "\n")
+        if let i = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("privatekey") || $0.contains(KeyVault.wgMarker) }) {
+            lines[i] = "PrivateKey = \(key)"
+        } else if let i = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces).lowercased() == "[interface]" }) {
+            lines.insert("PrivateKey = \(key)", at: i + 1)
+        } else {
+            lines.insert(contentsOf: ["[Interface]", "PrivateKey = \(key)"], at: 0)
+        }
+        return lines.joined(separator: "\n")
+    }
+}

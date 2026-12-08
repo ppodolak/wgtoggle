@@ -54,6 +54,7 @@ brew install --cask ppodolak/tap/wgtoggle
 - OpenVPN too: `.ovpn` configs next to WireGuard ones, with every login type (certificate, username/password, encrypted key, OTP, server challenges) and passwords in the Keychain (see [OpenVPN](#openvpn)).
 - Toggle one or all: click a tunnel to turn it on or off, or use **Connect All** / **Disconnect All**.
 - Add tunnels: import several `.conf` files at once, paste a config from your VPN portal, or drag files onto the app icon.
+- Move from other apps: **Import from Tunnelblick or Viscosity…** finds their configs (certificates included). Tunnelblick `.tblk`, Viscosity exports (`.visc`, `.visz`) and the WireGuard app's **Export Tunnels to Zip File** can also be imported directly. The WireGuard app keeps its tunnels in the Keychain, so it needs the export.
 - Conflict checks: warns before saving a config whose `AllowedIPs` overlap another tunnel, that routes `0.0.0.0/0`, or that sets a global `DNS =`.
 - Hook approval: shows `PostUp`/`PreUp`/… commands and asks you before they run as root (see [Security](#security)). A failing `PreUp`/`PostUp` hook cancels the connect and undoes it, as with wg-quick; end a hook with `|| true` if it may fail.
 - Kill switch, multi-hop and private keys in the Keychain (see [Kill switch, multi-hop, keys](#kill-switch-multi-hop-keys)).
@@ -67,7 +68,7 @@ brew install --cask ppodolak/tap/wgtoggle
 - Split DNS on import: a config with `DNS = …, corp` can be converted so only `*.corp` lookups use the VPN's DNS.
 - Auto-connect: per tunnel, at launch. With passwordless mode also after wake, after network changes and when a tunnel drops.
 - Profiles: save the current set of tunnels (for example "Work") and switch to it in one click.
-- Edit tunnels and import a config from a QR code (clipboard screenshot or image file).
+- Edit tunnels and import a config from a QR code (clipboard screenshot or image file). The editor checks the config as you type (with the line of the first mistake), shows the interface's public key, and **New Key Pair** puts in a fresh private key.
 - Global shortcut ⌃⌥⌘T toggles all tunnels.
 - Update check against GitHub Releases.
 - Command line tool: `wgtoggle status --json`, `up`, `down`, `profile`, `health` (see [Command line](#command-line)).
@@ -94,7 +95,7 @@ Or manually:
 
 > **Requirements:** macOS 13 or later and [Homebrew](https://brew.sh). `wireguard-go` is installed automatically if it's missing.
 
-> **Gatekeeper:** the app is ad-hoc signed, not notarized. The first time, right-click the app and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/WGToggle.app`.
+> **Gatekeeper:** releases are ad-hoc signed and not notarized until a Developer ID is set up (the release pipeline already signs and notarizes once its secrets exist; each release's notes say which). Until then, the first time, right-click the app and choose **Open**, or run `xattr -dr com.apple.quarantine /Applications/WGToggle.app`.
 
 Each release includes a `.sha256` file you can use to check the download: `shasum -a 256 -c WGToggle-x.y.z.dmg.sha256`. Releases also carry a build provenance attestation: `gh attestation verify WGToggle-x.y.z.dmg --repo ppodolak/wgtoggle` proves the DMG was built by this repository's CI.
 
@@ -107,7 +108,8 @@ Click the shield in the menu bar:
 | **wg-dev**, **wg-prod**, … | One line per tunnel with traffic, handshake and IP. A checkmark means it's up. Click to connect or disconnect. Hold ⌥ to copy the IP. |
 | **Connect All** / **Disconnect All** | Bring every tunnel up or down. |
 | **Profiles** ▸ | Switch to a saved set of tunnels, save the current set, or delete one. |
-| **Import Config Files…** | Add one or more `.conf` files. |
+| **Import Config Files…** | Add `.conf`/`.ovpn` files, a Tunnelblick `.tblk`, a Viscosity export or a zip of configs. |
+| **Import from Tunnelblick or Viscosity…** | Import every config those apps have for you, after one confirmation. |
 | **Add Tunnel (Paste Config)…** | Paste a config and give it a name. |
 | **Import QR Code…** | Read a config from a QR code on the clipboard or in an image file. |
 | **Edit Tunnel** ▸ | Change a config. Overlaps, DNS and hooks are checked on save. |
@@ -236,7 +238,7 @@ The rules keep no connection state, and loading them cuts existing connections t
 
 **Private keys in the Keychain** (Settings, or `wgtoggle keys on`): configs keep a marker instead of the key. Moving keys is all or nothing; `wgtoggle keys` shows where each config's key lives. Not used in passwordless mode: those configs are root-owned and only root can read them.
 
-**Profiles by Wi-Fi** (Profiles → Switch by Wi-Fi, or `wgtoggle wifi set "Office-5G" Work`): joining a network switches to the profile you chose for it; one profile can also be set for all other networks (`wgtoggle wifi other Home`). In passwordless mode it switches on its own, otherwise a notification says which profile fits. macOS only tells apps the Wi-Fi name with Location access, so the first rule asks for it; your location itself is never used.
+**Profiles by network** (Profiles → Switch by Network, or `wgtoggle wifi set "Office-5G" Work`): joining a network switches to the profile you chose for it. There's also a rule for Ethernet (`wgtoggle wifi ethernet Work`, it wins over Wi-Fi while a cable is connected) and one for all other networks (`wgtoggle wifi other Home`). A rule can also turn every tunnel off, for a network you trust (`wgtoggle wifi set "HomeNet" -`). Rules work while the app is running, so turn on Launch at Login. In passwordless mode it switches on its own, otherwise a notification says which profile fits. macOS only tells apps the Wi-Fi name with Location access, so the first rule asks for it; your location itself is never used.
 
 **Traffic history** (menu → Traffic History…, or `wgtoggle traffic [NAME] [--days N] [--json]`): received and sent bytes per tunnel per day, for the last 90 days, recorded from the counters the app already reads. Stored only on your Mac (`~/Library/Application Support/WGToggle/traffic.json`).
 
@@ -256,6 +258,8 @@ wgtoggle conflicts             # overlapping routes, default routes, shared DNS 
 wgtoggle dns                   # active split-DNS resolvers
 wgtoggle dns repair            # clean up resolvers left by a crashed tunnel or a reboot
 wgtoggle import office.ovpn    # add a WireGuard .conf or OpenVPN .ovpn (refuses configs with scripts)
+wgtoggle import tunnels.zip    # also a .tblk, a Viscosity export, a zip or a folder of configs
+wgtoggle import --from-apps    # everything Tunnelblick and Viscosity have
 wgtoggle check dev 10.8.0.1:22  # connectivity check for a tunnel (host:port or http(s) URL)
 wgtoggle health                # run all checks now (exit 1 if one fails)
 wgtoggle version               # app, wireguard-go and helper versions
@@ -435,7 +439,7 @@ Ideas being considered, roughly in order. Suggestions welcome in [issues](https:
 - [x] Siri and Shortcuts actions, `wgtoggle://` links
 - [x] Profiles by Wi-Fi network
 - [x] Traffic history per tunnel
-- [ ] Developer ID signing and notarization, then a proper privileged helper (SMAppService + XPC) instead of sudo
+- [ ] Developer ID certificate (the release pipeline signs and notarizes once its secrets are set), then a proper privileged helper (SMAppService + XPC) instead of sudo, and a Network Extension
 
 ## Support
 

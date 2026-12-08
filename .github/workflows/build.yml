@@ -57,9 +57,34 @@ jobs:
           echo "strict concurrency diagnostics: $n, exit code: $rc"
           test "$rc" -eq 0 && test "$n" -eq 0
 
+      # Tags only, and only when the Developer ID secrets exist: sign with it and notarize.
+      # DEVELOPER_ID_P12 (base64 .p12), DEVELOPER_ID_P12_PASSWORD, NOTARY_APPLE_ID, NOTARY_TEAM_ID, NOTARY_PASSWORD
+      - name: Signing keychain
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+        run: |
+          [[ -n "$P12" ]] || { echo "no Developer ID secret, the release is signed ad hoc"; exit 0; }
+          KC="$RUNNER_TEMP/signing.keychain-db"; KP=$(uuidgen)
+          security create-keychain -p "$KP" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/id.p12"
+          security import "$RUNNER_TEMP/id.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KP" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          ID=$(security find-identity -v -p codesigning "$KC" | awk -F'"' '/Developer ID Application/ {print $2; exit}')
+          [[ -n "$ID" ]] || { echo "no Developer ID Application identity in the .p12" >&2; exit 1; }
+          echo "SIGN_IDENTITY=$ID" >> "$GITHUB_ENV"
+
       - name: Build
         env:
           REQUIRE_APP_INTENTS: "1"   # releases must carry the Shortcuts metadata
+          NOTARY_APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.NOTARY_APPLE_ID || '' }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
         run: |
           ./build.sh
           ls build/WGToggle.app/Contents/Resources/Metadata.appintents
@@ -117,16 +142,19 @@ jobs:
 
       - name: Release
         env:
+          SIGNED: ${{ secrets.NOTARY_APPLE_ID != '' && secrets.DEVELOPER_ID_P12 != '' }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          NOTARIZED="The app is not notarized: on first launch right-click it and choose **Open**."
+          [[ "$SIGNED" != true ]] || NOTARIZED="Signed with a Developer ID and notarized by Apple."
           cat > notes.md <<NOTES
           ### Install
           \`\`\`
           brew install --cask ppodolak/tap/wgtoggle
           \`\`\`
-          Or download \`WGToggle-$VERSION.dmg\` and drag WGToggle into Applications. The app is not notarized: on first launch right-click it and choose **Open**.
+          Or download \`WGToggle-$VERSION.dmg\` and drag WGToggle into Applications. $NOTARIZED
 
           Requires macOS 13+ and Homebrew (wireguard-go is installed automatically). Changes: [CHANGELOG.md](https://github.com/$REPO/blob/main/CHANGELOG.md).
           NOTES

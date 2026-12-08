@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+- Import from other apps: menu → Import from Tunnelblick or Viscosity…, or `wgtoggle import --from-apps`. Tunnelblick `.tblk`, Viscosity exports (`.visc`, `.visz`), the WireGuard app's exported zip and folders of configs can be imported directly too.
+- Config editor: checks the config as you type and shows the first mistake with its line (Save stays off until it parses), shows the interface's public key, and has a New Key Pair button. Add Tunnel starts from a template when the clipboard holds no config.
+- Network rules: an Ethernet rule (wins over Wi-Fi while a cable is connected), and rules that turn every tunnel off on a network you trust (`wgtoggle wifi set "HomeNet" -`). The menu item is now Switch by Network.
+- Release builds are signed with a Developer ID (hardened runtime) and notarized when the repository has the signing secrets; otherwise they stay ad hoc signed, and the release notes say which.
+
 ### Security
 - Global DNS: services are listed whether enabled or not. A service switched off while connected keeps its backup and is restored; only a service that no longer exists is dropped. Only enabled services get the tunnel's DNS.
 - Global DNS: a failure to reapply DNS after a network change is no longer silent. The menu and `wgtoggle status` show it until a later change or `wgtoggle dns repair` succeeds.

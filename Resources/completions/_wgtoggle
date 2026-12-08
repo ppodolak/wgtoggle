@@ -17,7 +17,7 @@ _wgtoggle() {
     'keys:private keys in the Keychain'
     'killswitch:kill switch per tunnel'
     'traffic:traffic per day'
-    'wifi:switch profiles by Wi-Fi network'
+    'wifi:switch profiles by network (Wi-Fi or Ethernet)'
     'genkey:new WireGuard private key'
     'pubkey:public key for a private key on stdin'
     'version:app, wireguard-go and helper versions'
@@ -32,7 +32,7 @@ _wgtoggle() {
     up|down|check|hop|traffic) compadd -- ${(f)"$(wgtoggle list --names 2>/dev/null)"} ;;
     keys) (( CURRENT == 3 )) && compadd -- status on off ;;
     killswitch) if (( CURRENT == 3 )); then compadd -- status on off apply disable; else compadd -- ${(f)"$(wgtoggle list --names 2>/dev/null)"}; fi ;;
-    wifi) (( CURRENT == 3 )) && compadd -- status set other clear ;;
+    wifi) (( CURRENT == 3 )) && compadd -- status set other ethernet clear ;;
     dns) (( CURRENT == 3 )) && compadd -- repair ;;
     profile) (( CURRENT == 3 )) && compadd -- ${(f)"$(wgtoggle list --profiles 2>/dev/null)"} ;;
     status|routes) compadd -- --json ;;

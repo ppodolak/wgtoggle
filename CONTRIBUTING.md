@@ -60,6 +60,19 @@ There's no Xcode project. The app is plain Swift compiled with `swiftc`:
 
 Maintainers tag a version (`git tag v1.4.0 && git push origin v1.4.0`). CI builds the DMG, publishes the release and updates the Homebrew cask.
 
+### Signing and notarization
+
+Tag builds are signed with a Developer ID and notarized when these repository secrets exist (otherwise the release is ad hoc signed):
+
+| Secret | What |
+|---|---|
+| `DEVELOPER_ID_P12` | the "Developer ID Application" certificate and key, exported as .p12, base64 |
+| `DEVELOPER_ID_P12_PASSWORD` | the .p12's password |
+| `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID` | Apple ID and team ID of the developer account |
+| `NOTARY_PASSWORD` | an app-specific password for that Apple ID |
+
+Locally: `SIGN_IDENTITY="Developer ID Application: …" ./build.sh` (add the `NOTARY_*` variables to notarize too).
+
 ## Long runs, reboots and sleep
 
 CI runs `Tests/soak.sh` weekly (WireGuard rounds against a clean baseline, then OpenVPN and two WireGuard tunnels up together, with CPU and memory of the tunnel processes). For a 24-hour run, start the **soak** workflow by hand with `mixed_minutes: 1440` and `self_hosted: true` on a Mac registered as a self-hosted runner (GitHub-hosted runners stop after a few hours).

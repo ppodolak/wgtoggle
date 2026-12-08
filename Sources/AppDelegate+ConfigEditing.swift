@@ -7,9 +7,10 @@ import ServiceManagement
 extension AppDelegate {
     @objc func importConfig() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.init(filenameExtension: "conf")!, .init(filenameExtension: "ovpn")!]
+        panel.allowedContentTypes = ["conf", "ovpn", "zip", "tblk", "visc", "visz"].compactMap { .init(filenameExtension: $0) }
         panel.allowsMultipleSelection = true
-        panel.message = "Select WireGuard .conf or OpenVPN .ovpn files"
+        panel.canChooseDirectories = true
+        panel.message = "Select .conf or .ovpn files, Tunnelblick .tblk, Viscosity exports, or the WireGuard app's exported zip"
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK else { return }
         importFiles(panel.urls)
@@ -18,7 +19,7 @@ extension AppDelegate {
     /// Files dropped on the app icon / opened with the app, and wgtoggle:// links (Shortcuts, Siri, scripts).
     func application(_ sender: NSApplication, open urls: [URL]) {
         for u in urls where u.scheme?.lowercased() == "wgtoggle" { handleLink(u) }
-        importFiles(urls.filter { $0.isFileURL && ["conf", "ovpn"].contains($0.pathExtension.lowercased()) })
+        importFiles(urls.filter { $0.isFileURL && ["conf", "ovpn", "zip", "tblk", "visc", "visz"].contains($0.pathExtension.lowercased()) })
     }
 
     /// wgtoggle://up/NAME, down/NAME, toggle/NAME, profile/NAME, up-all, down-all
@@ -58,45 +59,44 @@ extension AppDelegate {
 
     func importFiles(_ urls: [URL]) {
         for url in urls {
-            guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size < 64_000,
-                  let text = try? String(contentsOf: url, encoding: .utf8) else {
-                Log.error("import: cannot read \(url.path) (missing, too big or not UTF-8)")
-                alert("Can't import file", "\(url.path)\n\nMissing, larger than 64 KB, or not a text file.")
-                continue
-            }
-            Log.info("import: \(url.path)")
-            addTunnel(suggestedName: url.deletingPathExtension().lastPathComponent, contents: text,
-                      baseDir: url.deletingLastPathComponent().path)
+            let unpacked = Migrate.expand(url.path)
+            defer { if let unpacked { try? FileManager.default.removeItem(atPath: unpacked) } }
+            let found = Migrate.configs(at: unpacked ?? url.path)
+            if found.isEmpty { alert("Nothing to import", "\(url.path)\n\nNo WireGuard or OpenVPN config was found in it."); continue }
+            for f in found { importOne(URL(fileURLWithPath: f.config), name: f.name) }
         }
     }
 
-    /// Paste a config (e.g. copied from WireGuard Portal).
+    /// Configs Tunnelblick and Viscosity have for this user, imported after one confirmation.
+    @objc func importFromApps() {
+        let found = Migrate.scan()
+        guard !found.isEmpty else {
+            alert("Nothing found", "No Tunnelblick or Viscosity configs were found for this user.\n\nThe WireGuard app keeps its tunnels to itself: in it, choose Export Tunnels to Zip File, then import that zip here.")
+            return
+        }
+        let list = found.map { "\($0.name) (\($0.source))" }.joined(separator: "\n")
+        guard confirm("Import \(found.count) tunnel\(found.count == 1 ? "" : "s")?\n\n\(list)", button: "Import") else { return }
+        for f in found { importOne(URL(fileURLWithPath: f.config), name: f.name) }
+    }
+
+    private func importOne(_ url: URL, name: String) {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size < 64_000,
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            Log.error("import: cannot read \(url.path) (missing, too big or not UTF-8)")
+            alert("Can't import file", "\(url.path)\n\nMissing, larger than 64 KB, or not a text file.")
+            return
+        }
+        Log.info("import: \(url.path)")
+        addTunnel(suggestedName: name, contents: text, baseDir: url.deletingLastPathComponent().path)
+    }
+
+    /// Paste a config (e.g. copied from WireGuard Portal), or start from an empty one.
     @objc func pasteConfig() {
-        let a = NSAlert()
-        a.messageText = "Add Tunnel"
-        a.informativeText = "Name (max 15 chars) and the config contents:"
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 270))
-        let nameField = NSTextField(frame: NSRect(x: 0, y: 244, width: 420, height: 24))
-        nameField.placeholderString = "e.g. wg-staging"
-        let scroll = NSTextView.scrollableTextView()
-        scroll.frame = NSRect(x: 0, y: 0, width: 420, height: 236)
-        scroll.borderType = .bezelBorder
-        let tv = scroll.documentView as! NSTextView
-        tv.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        tv.isAutomaticQuoteSubstitutionEnabled = false
-        tv.isAutomaticDashSubstitutionEnabled = false
-        tv.isAutomaticTextReplacementEnabled = false
-        if let clip = NSPasteboard.general.string(forType: .string), clip.contains("[Interface]") || OpenVPN.isConfig(clip) { tv.string = clip }
-        box.addSubview(nameField)
-        box.addSubview(scroll)
-        a.accessoryView = box
-        a.addButton(withTitle: "Add")
-        a.addButton(withTitle: "Cancel")
-        NSApp.activate(ignoringOtherApps: true)
-        a.window.initialFirstResponder = nameField
-        guard a.runModal() == .alertFirstButtonReturn else { return }
-        Log.info("paste: adding tunnel '\(nameField.stringValue)'")
-        addTunnel(suggestedName: nameField.stringValue, contents: tv.string)
+        let clip = NSPasteboard.general.string(forType: .string) ?? ""
+        let start = clip.contains("[Interface]") || OpenVPN.isConfig(clip) ? clip : "[Interface]\nAddress = \n\n[Peer]\nPublicKey = \nEndpoint = \nAllowedIPs = \n"
+        guard let (name, text) = configDialog(title: "Add Tunnel", name: "", text: start) else { return }
+        Log.info("paste: adding tunnel '\(name)'")
+        addTunnel(suggestedName: name, contents: text)
     }
 
     /// `baseDir`: folder the config came from (import), used to inline files an OpenVPN config refers to.
@@ -324,33 +324,70 @@ extension AppDelegate {
         }
     }
 
-    /// Shared editor for paste and edit.
+    /// Shared editor for paste and edit: checks the config as you type (Save only when it parses), shows the
+    /// public key, and can put in a new key pair.
     func configDialog(title: String, name: String, text: String, nameEditable: Bool = true) -> (String, String)? {
         let a = NSAlert()
         a.messageText = title
         a.informativeText = nameEditable ? "Name (max 15 chars) and the config contents:" : "Overlaps, DNS and hooks are checked when you save."
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 300))
-        let nameField = NSTextField(frame: NSRect(x: 0, y: 274, width: 460, height: 24))
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 360))
+        let nameField = NSTextField(frame: NSRect(x: 0, y: 334, width: 520, height: 24))
         nameField.placeholderString = "e.g. wg-staging"
         nameField.stringValue = name
         nameField.isEditable = nameEditable
         let scroll = NSTextView.scrollableTextView()
-        scroll.frame = NSRect(x: 0, y: 0, width: 460, height: 266)
+        scroll.frame = NSRect(x: 0, y: 58, width: 520, height: 268)
         scroll.borderType = .bezelBorder
         let tv = scroll.documentView as! NSTextView
         tv.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
         tv.isAutomaticTextReplacementEnabled = false
+        tv.isAutomaticSpellingCorrectionEnabled = false
         tv.string = text
-        box.addSubview(nameField)
-        box.addSubview(scroll)
+        let status = NSTextField(wrappingLabelWithString: "")
+        status.frame = NSRect(x: 0, y: 26, width: 520, height: 30)
+        status.font = .systemFont(ofSize: 11)
+        status.isSelectable = true   // the public key can be copied
+        let newKey = NSButton(title: "New Key Pair", target: nil, action: nil)
+        newKey.frame = NSRect(x: 0, y: 0, width: 130, height: 24)
+        newKey.bezelStyle = .rounded
+        for v in [nameField, scroll, status, newKey] as [NSView] { box.addSubview(v) }
         a.accessoryView = box
         a.addButton(withTitle: "Save")
         a.addButton(withTitle: "Cancel")
+        let watcher = EditorWatcher { [weak tv] in
+            guard let tv else { return }
+            let r = ConfigCheck.summary(tv.string)
+            status.stringValue = r.message
+            status.textColor = r.ok ? .secondaryLabelColor : .systemRed
+            a.buttons.first?.isEnabled = r.ok
+            newKey.isHidden = OpenVPN.isConfig(tv.string)
+        }
+        tv.delegate = watcher
+        newKey.target = watcher
+        newKey.action = #selector(EditorWatcher.newKeyPair(_:))
+        watcher.replaceKey = { [weak tv, weak watcher] in
+            guard let tv, let watcher, let t = ConfigCheck.withNewKey(tv.string) else { return }
+            tv.string = t
+            watcher.changed()
+        }
+        watcher.changed()
         NSApp.activate(ignoringOtherApps: true)
         a.window.initialFirstResponder = nameEditable ? nameField : tv
-        guard a.runModal() == .alertFirstButtonReturn else { return nil }
-        return (nameField.stringValue, tv.string)
+        let ok = a.runModal() == .alertFirstButtonReturn
+        withExtendedLifetime(watcher) {}
+        return ok ? (nameField.stringValue, tv.string) : nil
     }
+}
+
+/// Text view delegate for the config editor (kept alive by the dialog).
+@MainActor
+final class EditorWatcher: NSObject, NSTextViewDelegate {
+    let onChange: () -> Void
+    var replaceKey: (() -> Void)?
+    init(_ onChange: @escaping () -> Void) { self.onChange = onChange }
+    func changed() { onChange() }
+    func textDidChange(_ notification: Notification) { onChange() }
+    @objc func newKeyPair(_ sender: Any?) { replaceKey?() }
 }

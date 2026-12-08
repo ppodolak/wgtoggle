@@ -70,6 +70,7 @@ extension AppDelegate {
 
         menu.addItem(.separator())
         menu.addItem(item("Import Config Files…", #selector(importConfig)))
+        menu.addItem(item("Import from Tunnelblick or Viscosity…", #selector(importFromApps)))
         menu.addItem(item("Add Tunnel (Paste Config)…", #selector(pasteConfig)))
         menu.addItem(item("Import QR Code…", #selector(importQR)))
         if !tunnels.isEmpty {
@@ -284,8 +285,8 @@ extension AppDelegate {
             // Profiles by Wi-Fi: this network's rule, the "other networks" rule, and the list of rules
             let rules = WiFiProfiles.rules
             func ruleMenu(_ title: String, _ net: String) -> NSMenuItem {
-                submenu(title, profiles.keys.sorted().map { p in
-                    let mi = item(p, #selector(setWiFiRule(_:))); mi.representedObject = [net, p]
+                submenu(title, (profiles.keys.sorted() + [WiFiProfiles.disconnect]).map { p in
+                    let mi = item(p == WiFiProfiles.disconnect ? "Disconnect All" : p, #selector(setWiFiRule(_:))); mi.representedObject = [net, p]
                     mi.state = rules[net] == p ? .on : .off
                     return mi
                 })
@@ -295,17 +296,18 @@ extension AppDelegate {
             else if rules.isEmpty || !WiFiProfiles.hasLocationAccess {
                 wifi.append(disabled(rules.isEmpty ? "Join a Wi-Fi network to add a rule" : "Needs Location access (System Settings → Privacy)"))
             }
+            wifi.append(ruleMenu("On Ethernet", WiFiProfiles.ethernet))
             wifi.append(ruleMenu("On Other Networks", WiFiProfiles.other))
-            let named = rules.keys.filter { $0 != WiFiProfiles.other }.sorted()
+            let named = rules.keys.filter { $0 != WiFiProfiles.other && $0 != WiFiProfiles.ethernet }.sorted()
             if !named.isEmpty {
                 wifi.append(.separator())
                 wifi += named.map { n in
-                    let mi = item("“\(n)” → \(rules[n] ?? "") (click to remove)", #selector(setWiFiRule(_:)))
+                    let mi = item("“\(n)” → \(WiFiProfiles.label(profile: rules[n] ?? "")) (click to remove)", #selector(setWiFiRule(_:)))
                     mi.representedObject = [n, rules[n] ?? ""]
                     return mi
                 }
             }
-            items.append(submenu("Switch by Wi-Fi", wifi))
+            items.append(submenu("Switch by Network", wifi))
         }
         if !profiles.isEmpty {
             items.append(submenu("Delete Profile", profiles.keys.sorted().map { n in
