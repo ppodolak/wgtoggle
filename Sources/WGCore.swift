@@ -798,6 +798,8 @@ enum GlobalDNS {
     /// The outcome is also left in `errorFile` (0644) for the app: present = DNS isn't as it should be.
     static func settle(_ st: inout Store) throws {
         do { try settleOnce(&st); try? FileManager.default.removeItem(atPath: errorFile) } catch {
+            try? FileManager.default.createDirectory(atPath: (errorFile as NSString).deletingLastPathComponent, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o755])
             FileManager.default.createFile(atPath: errorFile, contents: Data(error.localizedDescription.utf8), attributes: [.posixPermissions: 0o644])
             throw error
         }
@@ -845,7 +847,6 @@ enum GlobalDNS {
         case .missing: st = Store()
         case .ok(let s): st = s
         }
-        try FileManager.default.createDirectory(atPath: WGCore.runDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         try backUpNewServices(&st, try services())
         guard !st.original.isEmpty else { throw wgErr("no network service to set DNS on") }
         try save(st)   // originals are on disk before anything changes
