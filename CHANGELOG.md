@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.22.0 - 2026-12-09
 
 ### Added
 - Import from other apps: menu → Import from Tunnelblick or Viscosity…, or `wgtoggle import --from-apps`. Tunnelblick `.tblk`, Viscosity exports (`.visc`, `.visz`), the WireGuard app's exported zip and folders of configs can be imported directly too.
